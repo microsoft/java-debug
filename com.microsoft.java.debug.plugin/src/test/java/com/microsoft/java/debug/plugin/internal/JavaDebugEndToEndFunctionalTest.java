@@ -27,6 +27,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -153,30 +154,15 @@ public class JavaDebugEndToEndFunctionalTest {
         byte[] launchFrame = buildDapFrame(buildRequestJson(2, "launch", launchArgs));
 
         // 1. Raw initialize + launch with no JavaDebug-Auth header.
-        try (Socket unauth = new Socket()) {
-            unauth.connect(new InetSocketAddress(host, port), 2_000);
-            unauth.setSoTimeout(2_000);
-            unauth.getOutputStream().write(initFrame);
-            unauth.getOutputStream().write(launchFrame);
-            unauth.getOutputStream().flush();
-            assertEquals(-1, unauth.getInputStream().read());
-        }
+        sendAndAssertRejectedWithoutResponse(host, port, initFrame, launchFrame);
         Thread.sleep(200);
         assertFalse("Unauthenticated launch request must never execute.", Files.exists(sentinelFile));
 
         // 2. Wrong 64-hex token + initialize + launch.
         String wrongToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        try (Socket wrongAuth = new Socket()) {
-            wrongAuth.connect(new InetSocketAddress(host, port), 2_000);
-            wrongAuth.setSoTimeout(2_000);
-            byte[] wrongHeader = (JavaDebugServer.AUTH_HEADER_PREFIX + wrongToken + "\r\n\r\n")
-                    .getBytes(StandardCharsets.US_ASCII);
-            wrongAuth.getOutputStream().write(wrongHeader);
-            wrongAuth.getOutputStream().write(initFrame);
-            wrongAuth.getOutputStream().write(launchFrame);
-            wrongAuth.getOutputStream().flush();
-            assertEquals(-1, wrongAuth.getInputStream().read());
-        }
+        byte[] wrongHeader = (JavaDebugServer.AUTH_HEADER_PREFIX + wrongToken + "\r\n\r\n")
+                .getBytes(StandardCharsets.US_ASCII);
+        sendAndAssertRejectedWithoutResponse(host, port, wrongHeader, initFrame, launchFrame);
         Thread.sleep(200);
         assertFalse("Wrong-token launch payload must never execute.", Files.exists(sentinelFile));
 
@@ -408,6 +394,30 @@ public class JavaDebugEndToEndFunctionalTest {
         classesDir = Paths.get(binFolder.getLocationURI());
         if (!Files.exists(classesDir.resolve("SampleDebuggee.class"))) {
             compileWithJavac(sourceFilePath, classesDir);
+        }
+    }
+
+    private static void sendAndAssertRejectedWithoutResponse(String host, int port, byte[]... chunks)
+            throws IOException {
+        ByteArrayOutputStream combined = new ByteArrayOutputStream();
+        for (byte[] chunk : chunks) {
+            combined.write(chunk);
+        }
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), 2_000);
+            socket.setSoTimeout(2_000);
+            try {
+                socket.getOutputStream().write(combined.toByteArray());
+                socket.getOutputStream().flush();
+            } catch (SocketException ignored) {
+                // Server may reset the socket immediately once the invalid header is detected.
+            }
+            try {
+                int read = socket.getInputStream().read();
+                assertEquals(-1, read);
+            } catch (SocketException expectedReset) {
+                // Closing a socket with unread bytes in SO_RCVBUF sends TCP RST on BSD/macOS.
+            }
         }
     }
 

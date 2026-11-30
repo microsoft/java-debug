@@ -23,6 +23,7 @@ import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Map;
@@ -62,15 +63,8 @@ public class JavaDebugServerTest {
         assertEquals(64, authToken.length());
 
         // 1. Rogue unauthenticated client sends raw DAP initialize without token.
-        try (Socket unauthSocket = new Socket()) {
-            unauthSocket.connect(new InetSocketAddress(host, port), 1_000);
-            unauthSocket.setSoTimeout(1_000);
-            byte[] rawInit = buildDapFrame("{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{}}");
-            unauthSocket.getOutputStream().write(rawInit);
-            unauthSocket.getOutputStream().flush();
-            int read = unauthSocket.getInputStream().read();
-            assertEquals("Unauthenticated socket must be closed without emitting any DAP response.", -1, read);
-        }
+        byte[] rawInit = buildDapFrame("{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{}}");
+        sendAndAssertRejectedWithoutResponse(host, port, rawInit);
 
         // 2. Rogue stalled scanner holds an open socket without sending anything.
         try (Socket stalledScanner = new Socket()) {
@@ -144,6 +138,25 @@ public class JavaDebugServerTest {
             assertTrue(((Number) map.get("port")).intValue() > 0);
         } finally {
             JavaDebugServer.shutdownInstance();
+        }
+    }
+
+    private static void sendAndAssertRejectedWithoutResponse(String host, int port, byte[] payload) throws IOException {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), 1_000);
+            socket.setSoTimeout(1_000);
+            try {
+                socket.getOutputStream().write(payload);
+                socket.getOutputStream().flush();
+            } catch (SocketException ignored) {
+                // Server may reset the socket immediately once the invalid prefix is detected.
+            }
+            try {
+                int read = socket.getInputStream().read();
+                assertEquals("Unauthenticated socket must be closed without emitting any DAP response.", -1, read);
+            } catch (SocketException expectedReset) {
+                // Closing a socket with unread bytes in SO_RCVBUF sends TCP RST on BSD/macOS.
+            }
         }
     }
 
