@@ -25,9 +25,12 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.After;
 import org.junit.Before;
@@ -144,6 +147,115 @@ public class JavaDebugServerTest {
     }
 
     @Test
+    public void enforcesAbsoluteAuthHandshakeDeadlineAgainstSlowDripClient() throws Exception {
+        JavaDebugServer deadlineServer = new JavaDebugServer(
+                JdtProviderContextFactory::createProviderContext, 5_000, 200);
+        try {
+            Map<String, Object> descriptor = deadlineServer.startDebugSession();
+            String host = (String) descriptor.get("host");
+            int port = ((Number) descriptor.get("port")).intValue();
+            String authToken = (String) descriptor.get("authToken");
+
+            long startNanos = System.nanoTime();
+            try (Socket slowClient = new Socket()) {
+                slowClient.connect(new InetSocketAddress(host, port), 1_000);
+                slowClient.setSoTimeout(1_000);
+                byte[] authBytes = (JavaDebugServer.AUTH_HEADER_PREFIX + authToken + "\r\n\r\n")
+                        .getBytes(StandardCharsets.US_ASCII);
+                try {
+                    for (byte b : authBytes) {
+                        slowClient.getOutputStream().write(b);
+                        slowClient.getOutputStream().flush();
+                        Thread.sleep(60);
+                    }
+                } catch (SocketException ignored) {
+                    // Expected once server closes socket at absolute handshake deadline.
+                }
+                try {
+                    int next = slowClient.getInputStream().read();
+                    assertEquals(-1, next);
+                } catch (SocketException ignored) {
+                    // Expected TCP RST on platforms with unread bytes buffered.
+                }
+            }
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertTrue("Expected slow-drip auth handshake to fail near 200ms, took " + elapsedMs + "ms",
+                    elapsedMs < 1_200);
+
+            // Listener is still open within its 5s accept window and accepts a fast valid client.
+            authenticateAndDisconnect(host, port, authToken);
+        } finally {
+            deadlineServer.stop();
+        }
+    }
+
+    @Test
+    public void stalledClientsOnOneSessionCannotStarveOtherSessionsOrPool() throws Exception {
+        JavaDebugServer isolatedServer = new JavaDebugServer(
+                JdtProviderContextFactory::createProviderContext, 5_000, 1_500, 4, 4, 2, 4);
+        List<Socket> stalledSockets = new ArrayList<>();
+        try {
+            Map<String, Object> floodedSession = isolatedServer.startDebugSession();
+            String host1 = (String) floodedSession.get("host");
+            int port1 = ((Number) floodedSession.get("port")).intValue();
+
+            // Open more stalled sockets on session 1 than both per-listener (2) and total handshake (4) caps.
+            for (int i = 0; i < 5; i++) {
+                Socket s = new Socket();
+                s.connect(new InetSocketAddress(host1, port1), 1_000);
+                stalledSockets.add(s);
+            }
+            Thread.sleep(100);
+
+            // Creating and authenticating an unrelated session 2 must still succeed without starvation.
+            Map<String, Object> healthySession = isolatedServer.startDebugSession();
+            authenticateAndDisconnect(
+                    (String) healthySession.get("host"),
+                    ((Number) healthySession.get("port")).intValue(),
+                    (String) healthySession.get("authToken"));
+        } finally {
+            for (Socket s : stalledSockets) {
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                    // Ignore
+                }
+            }
+            isolatedServer.stop();
+        }
+    }
+
+    @Test
+    public void saturatingPendingListenersDoesNotStarveAuthenticationOfExistingSessions() throws Exception {
+        JavaDebugServer cappedServer = new JavaDebugServer(
+                JdtProviderContextFactory::createProviderContext, 5_000, 1_500, 2, 4, 2, 4);
+        try {
+            Map<String, Object> s1 = cappedServer.startDebugSession();
+            Map<String, Object> s2 = cappedServer.startDebugSession();
+            assertEquals(2, cappedServer.getPendingListenerCount());
+
+            try {
+                cappedServer.startDebugSession();
+                fail("Expected RejectedExecutionException when listener pool is full.");
+            } catch (RejectedExecutionException expected) {
+                assertEquals(2, cappedServer.getPendingListenerCount());
+            }
+
+            // Even with listener pool 100% full before connecting, both pending sessions authenticate cleanly.
+            authenticateAndDisconnect(
+                    (String) s1.get("host"),
+                    ((Number) s1.get("port")).intValue(),
+                    (String) s1.get("authToken"));
+            authenticateAndDisconnect(
+                    (String) s2.get("host"),
+                    ((Number) s2.get("port")).intValue(),
+                    (String) s2.get("authToken"));
+        } finally {
+            cappedServer.stop();
+        }
+    }
+
+    @Test
     public void legacyZeroArgStartSessionIsDisabledByDefault() throws Exception {
         try {
             JavaDebugDelegateCommandHandler.startDebugSession(Collections.emptyList());
@@ -165,6 +277,34 @@ public class JavaDebugServerTest {
             assertTrue(((Number) map.get("port")).intValue() > 0);
         } finally {
             JavaDebugServer.shutdownInstance();
+        }
+    }
+
+    private static void authenticateAndDisconnect(String host, int port, String authToken) throws IOException {
+        try (Socket validClient = new Socket()) {
+            validClient.connect(new InetSocketAddress(host, port), 1_000);
+            validClient.setSoTimeout(2_000);
+
+            byte[] authBytes = (JavaDebugServer.AUTH_HEADER_PREFIX + authToken + "\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII);
+            byte[] initFrame = buildDapFrame(
+                    "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"adapterID\":\"java\"}}");
+            byte[] disconnectFrame = buildDapFrame(
+                    "{\"seq\":2,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{}}");
+
+            OutputStream out = validClient.getOutputStream();
+            ByteArrayOutputStream combined = new ByteArrayOutputStream();
+            combined.write(authBytes);
+            combined.write(initFrame);
+            out.write(combined.toByteArray());
+            out.flush();
+
+            String firstMessage = readSingleDapBody(validClient.getInputStream());
+            assertTrue("Expected initialize response/event, got: " + firstMessage,
+                    firstMessage.contains("\"initialize\"") || firstMessage.contains("\"initialized\""));
+
+            out.write(disconnectFrame);
+            out.flush();
         }
     }
 

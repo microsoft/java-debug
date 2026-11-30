@@ -12,6 +12,7 @@
 package com.microsoft.java.debug.plugin.internal;
 
 import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -265,13 +266,15 @@ public class LoopbackSocketListeningConnector extends SocketListeningConnectorIm
     }
 
     static final class LoopbackSocketConnection extends Connection {
+        private final Object readLock = new Object();
+        private final Object writeLock = new Object();
         private Socket socket;
-        private final InputStream input;
+        private final DataInputStream dataInput;
         private final OutputStream output;
 
         LoopbackSocketConnection(Socket socket, InputStream input, OutputStream output) {
             this.socket = socket;
-            this.input = input;
+            this.dataInput = new DataInputStream(input);
             this.output = output;
         }
 
@@ -294,20 +297,43 @@ public class LoopbackSocketListeningConnector extends SocketListeningConnectorIm
 
         @Override
         public byte[] readPacket() throws IOException {
-            DataInputStream dataInput;
-            synchronized (this) {
+            if (!isOpen()) {
+                throw new ClosedConnectionException();
+            }
+            synchronized (this.readLock) {
                 if (!isOpen()) {
                     throw new ClosedConnectionException();
                 }
-                dataInput = new DataInputStream(this.input);
-            }
-            synchronized (dataInput) {
-                int packetLength;
+                int b0;
+                int b1;
+                int b2;
+                int b3;
                 try {
-                    packetLength = dataInput.readInt();
-                } catch (IOException e) {
-                    throw new ClosedConnectionException();
+                    b0 = this.dataInput.read();
+                    if (b0 < 0) {
+                        // Eclipse JDT's PacketReceiveManager passes readPacket() directly to JdwpPacket.build(),
+                        // which throws ArrayIndexOutOfBoundsException on empty arrays; it expects ClosedConnectionException
+                        // on a clean packet-boundary EOF to trigger normal VMDisconnectEvent dispatch.
+                        throw new ClosedConnectionException();
+                    }
+                    b1 = this.dataInput.read();
+                    b2 = this.dataInput.read();
+                    b3 = this.dataInput.read();
+                } catch (ClosedConnectionException closedEx) {
+                    throw closedEx;
+                } catch (IOException ioEx) {
+                    if (!isOpen()) {
+                        throw new ClosedConnectionException();
+                    }
+                    throw ioEx;
                 }
+                if ((b1 | b2 | b3) < 0) {
+                    throw new EOFException("Unexpected EOF in JDWP packet header");
+                }
+                int packetLength = ((b0 & 0xFF) << 24)
+                        | ((b1 & 0xFF) << 16)
+                        | ((b2 & 0xFF) << 8)
+                        | (b3 & 0xFF);
                 if (packetLength < MIN_JDWP_PACKET_LENGTH) {
                     close();
                     throw new IOException("JDWP Packet under 11 bytes");
@@ -317,11 +343,18 @@ public class LoopbackSocketListeningConnector extends SocketListeningConnectorIm
                     throw new IOException("JDWP Packet exceeds maximum allowed length: " + packetLength);
                 }
                 byte[] packet = new byte[packetLength];
-                packet[0] = (byte) ((packetLength >>> 24) & 0xFF);
-                packet[1] = (byte) ((packetLength >>> 16) & 0xFF);
-                packet[2] = (byte) ((packetLength >>> 8) & 0xFF);
-                packet[3] = (byte) (packetLength & 0xFF);
-                dataInput.readFully(packet, 4, packetLength - 4);
+                packet[0] = (byte) b0;
+                packet[1] = (byte) b1;
+                packet[2] = (byte) b2;
+                packet[3] = (byte) b3;
+                try {
+                    this.dataInput.readFully(packet, 4, packetLength - 4);
+                } catch (IOException ioEx) {
+                    if (!isOpen()) {
+                        throw new ClosedConnectionException();
+                    }
+                    throw ioEx;
+                }
                 return packet;
             }
         }
@@ -344,16 +377,19 @@ public class LoopbackSocketListeningConnector extends SocketListeningConnectorIm
             if (packetLength > packet.length) {
                 throw new IllegalArgumentException("Invalid JDWP packet: Specified length is greater than actual length");
             }
-            OutputStream targetOut;
-            synchronized (this) {
+            synchronized (this.writeLock) {
                 if (!isOpen()) {
                     throw new ClosedConnectionException();
                 }
-                targetOut = this.output;
-            }
-            synchronized (targetOut) {
-                targetOut.write(packet, 0, packetLength);
-                targetOut.flush();
+                try {
+                    this.output.write(packet, 0, packetLength);
+                    this.output.flush();
+                } catch (IOException ioEx) {
+                    if (!isOpen()) {
+                        throw new ClosedConnectionException();
+                    }
+                    throw ioEx;
+                }
             }
         }
 

@@ -11,12 +11,15 @@
 
 package com.microsoft.java.debug.plugin.internal;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -24,8 +27,11 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
@@ -35,6 +41,7 @@ import com.sun.jdi.connect.Connector;
 import com.sun.jdi.connect.IllegalConnectorArgumentsException;
 import com.sun.jdi.connect.ListeningConnector;
 import com.sun.jdi.connect.TransportTimeoutException;
+import com.sun.jdi.connect.spi.ClosedConnectionException;
 
 public class LoopbackSocketListeningConnectorTest {
 
@@ -188,6 +195,138 @@ public class LoopbackSocketListeningConnectorTest {
         } finally {
             connector.stopListening(args);
             dripClient.get(2, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void distinguishesCleanEofFromTruncatedPacketAndClosedConnection() throws Exception {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+
+        // 1. Clean EOF between packets throws ClosedConnectionException required by Eclipse JDT PacketReceiveManager.
+        try (ServerSocket server = new ServerSocket(0, 1, loopback);
+                Socket peer = new Socket()) {
+            peer.connect(new InetSocketAddress(loopback, server.getLocalPort()), 1_000);
+            try (Socket accepted = server.accept()) {
+                LoopbackSocketListeningConnector.LoopbackSocketConnection connection =
+                        new LoopbackSocketListeningConnector.LoopbackSocketConnection(
+                                accepted, accepted.getInputStream(), accepted.getOutputStream());
+                peer.shutdownOutput();
+                try {
+                    connection.readPacket();
+                    fail("Expected ClosedConnectionException on clean packet-boundary EOF for Eclipse JDT.");
+                } catch (ClosedConnectionException expected) {
+                    assertTrue(connection.isOpen());
+                }
+
+                connection.close();
+                try {
+                    connection.readPacket();
+                    fail("Expected ClosedConnectionException after local close().");
+                } catch (ClosedConnectionException expected) {
+                    assertFalse(connection.isOpen());
+                }
+            }
+        }
+
+        // 2. Truncated 2-byte header throws EOFException (not ClosedConnectionException).
+        try (ServerSocket server = new ServerSocket(0, 1, loopback);
+                Socket peer = new Socket()) {
+            peer.connect(new InetSocketAddress(loopback, server.getLocalPort()), 1_000);
+            try (Socket accepted = server.accept()) {
+                LoopbackSocketListeningConnector.LoopbackSocketConnection connection =
+                        new LoopbackSocketListeningConnector.LoopbackSocketConnection(
+                                accepted, accepted.getInputStream(), accepted.getOutputStream());
+                peer.getOutputStream().write(new byte[] {0, 0});
+                peer.shutdownOutput();
+                try {
+                    connection.readPacket();
+                    fail("Expected EOFException for truncated JDWP header.");
+                } catch (EOFException expected) {
+                    assertTrue(connection.isOpen());
+                }
+            }
+        }
+
+        // 3. Truncated body throws EOFException (not ClosedConnectionException).
+        try (ServerSocket server = new ServerSocket(0, 1, loopback);
+                Socket peer = new Socket()) {
+            peer.connect(new InetSocketAddress(loopback, server.getLocalPort()), 1_000);
+            try (Socket accepted = server.accept()) {
+                LoopbackSocketListeningConnector.LoopbackSocketConnection connection =
+                        new LoopbackSocketListeningConnector.LoopbackSocketConnection(
+                                accepted, accepted.getInputStream(), accepted.getOutputStream());
+                DataOutputStream out = new DataOutputStream(peer.getOutputStream());
+                out.writeInt(15);
+                out.write(new byte[] {1, 2, 3});
+                out.flush();
+                peer.shutdownOutput();
+                try {
+                    connection.readPacket();
+                    fail("Expected EOFException for truncated JDWP body.");
+                } catch (EOFException expected) {
+                    assertTrue(connection.isOpen());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void serializesConcurrentPacketReadsWithoutCorruptingStream() throws Exception {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        try (ServerSocket server = new ServerSocket(0, 1, loopback);
+                Socket peer = new Socket()) {
+            peer.connect(new InetSocketAddress(loopback, server.getLocalPort()), 1_000);
+            try (Socket accepted = server.accept()) {
+                LoopbackSocketListeningConnector.LoopbackSocketConnection connection =
+                        new LoopbackSocketListeningConnector.LoopbackSocketConnection(
+                                accepted, accepted.getInputStream(), accepted.getOutputStream());
+
+                byte[] packetA = new byte[15];
+                packetA[3] = 15;
+                Arrays.fill(packetA, 4, 15, (byte) 0x2A);
+
+                byte[] packetB = new byte[15];
+                packetB[3] = 15;
+                Arrays.fill(packetB, 4, 15, (byte) 0x5B);
+
+                CountDownLatch readersReady = new CountDownLatch(2);
+                CompletableFuture<byte[]> firstRead = CompletableFuture.supplyAsync(() -> {
+                    readersReady.countDown();
+                    try {
+                        return connection.readPacket();
+                    } catch (IOException ex) {
+                        throw new RuntimeException(ex);
+                    }
+                });
+                CompletableFuture<byte[]> secondRead = CompletableFuture.supplyAsync(() -> {
+                    readersReady.countDown();
+                    try {
+                        return connection.readPacket();
+                    } catch (IOException ex) {
+                        throw new RuntimeException(ex);
+                    }
+                });
+
+                assertTrue(readersReady.await(2, TimeUnit.SECONDS));
+                for (byte b : packetA) {
+                    peer.getOutputStream().write(b);
+                    peer.getOutputStream().flush();
+                }
+                for (byte b : packetB) {
+                    peer.getOutputStream().write(b);
+                    peer.getOutputStream().flush();
+                }
+
+                List<byte[]> received = Arrays.asList(
+                        firstRead.get(2, TimeUnit.SECONDS),
+                        secondRead.get(2, TimeUnit.SECONDS));
+                if (Arrays.equals(packetA, received.get(0))) {
+                    assertArrayEquals(packetB, received.get(1));
+                } else {
+                    assertArrayEquals(packetB, received.get(0));
+                    assertArrayEquals(packetA, received.get(1));
+                }
+            }
         }
     }
 }

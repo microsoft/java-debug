@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -55,7 +56,10 @@ public class JavaDebugServer implements IDebugServer {
     private static final int DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
     private static final int MAX_AUTH_FRAME_BYTES = 256;
     private static final int SESSION_BACKLOG = 8;
-    private static final int MAX_CONCURRENT_TASKS = 128;
+    private static final int DEFAULT_MAX_CONCURRENT_LISTENERS = 64;
+    private static final int DEFAULT_MAX_CONCURRENT_HANDSHAKES = 64;
+    private static final int DEFAULT_MAX_CANDIDATES_PER_LISTENER = 8;
+    private static final int DEFAULT_MAX_CONCURRENT_SESSIONS = 128;
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger(1);
 
     private static JavaDebugServer singletonInstance;
@@ -63,29 +67,62 @@ public class JavaDebugServer implements IDebugServer {
     private final Supplier<IProviderContext> providerContextFactory;
     private final int acceptTimeoutMs;
     private final int handshakeTimeoutMs;
-    private final int maxConcurrentTasks;
+    private final int maxConcurrentListeners;
+    private final int maxConcurrentHandshakes;
+    private final int maxCandidatesPerListener;
+    private final int maxConcurrentSessions;
     private final Set<ServerSocket> pendingListeners = ConcurrentHashMap.newKeySet();
     private final Set<ActiveSession> activeSessions = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean stopped = new AtomicBoolean(false);
-    private ExecutorService executor;
+    private ExecutorService listenerExecutor;
+    private ExecutorService handshakeExecutor;
+    private ExecutorService sessionExecutor;
 
     private JavaDebugServer() {
         this(JdtProviderContextFactory::createProviderContext, DEFAULT_ACCEPT_TIMEOUT_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS);
     }
 
     JavaDebugServer(Supplier<IProviderContext> providerContextFactory, int acceptTimeoutMs, int handshakeTimeoutMs) {
-        this(providerContextFactory, acceptTimeoutMs, handshakeTimeoutMs, MAX_CONCURRENT_TASKS);
+        this(
+                providerContextFactory,
+                acceptTimeoutMs,
+                handshakeTimeoutMs,
+                DEFAULT_MAX_CONCURRENT_LISTENERS,
+                DEFAULT_MAX_CONCURRENT_HANDSHAKES,
+                DEFAULT_MAX_CANDIDATES_PER_LISTENER,
+                DEFAULT_MAX_CONCURRENT_SESSIONS);
     }
 
     JavaDebugServer(
             Supplier<IProviderContext> providerContextFactory,
             int acceptTimeoutMs,
             int handshakeTimeoutMs,
-            int maxConcurrentTasks) {
+            int maxConcurrentListeners) {
+        this(
+                providerContextFactory,
+                acceptTimeoutMs,
+                handshakeTimeoutMs,
+                maxConcurrentListeners,
+                DEFAULT_MAX_CONCURRENT_HANDSHAKES,
+                DEFAULT_MAX_CANDIDATES_PER_LISTENER,
+                DEFAULT_MAX_CONCURRENT_SESSIONS);
+    }
+
+    JavaDebugServer(
+            Supplier<IProviderContext> providerContextFactory,
+            int acceptTimeoutMs,
+            int handshakeTimeoutMs,
+            int maxConcurrentListeners,
+            int maxConcurrentHandshakes,
+            int maxCandidatesPerListener,
+            int maxConcurrentSessions) {
         this.providerContextFactory = providerContextFactory;
         this.acceptTimeoutMs = acceptTimeoutMs;
         this.handshakeTimeoutMs = handshakeTimeoutMs;
-        this.maxConcurrentTasks = maxConcurrentTasks;
+        this.maxConcurrentListeners = maxConcurrentListeners;
+        this.maxConcurrentHandshakes = maxConcurrentHandshakes;
+        this.maxCandidatesPerListener = maxCandidatesPerListener;
+        this.maxConcurrentSessions = maxConcurrentSessions;
     }
 
     /**
@@ -125,7 +162,7 @@ public class JavaDebugServer implements IDebugServer {
         String host = bindAddress.getHostAddress();
 
         try {
-            getOrCreateExecutor().execute(() -> acceptAuthenticatedClientLoop(sessionListener, expectedHandshake));
+            getOrCreateListenerExecutor().execute(() -> acceptAuthenticatedClientLoop(sessionListener, expectedHandshake));
         } catch (RuntimeException ex) {
             pendingListeners.remove(sessionListener);
             closeQuietly(sessionListener);
@@ -153,7 +190,7 @@ public class JavaDebugServer implements IDebugServer {
         int port = sessionListener.getLocalPort();
 
         try {
-            getOrCreateExecutor().execute(() -> acceptLegacySingleClient(sessionListener));
+            getOrCreateListenerExecutor().execute(() -> acceptLegacySingleClient(sessionListener));
         } catch (RuntimeException ex) {
             pendingListeners.remove(sessionListener);
             closeQuietly(sessionListener);
@@ -185,10 +222,12 @@ public class JavaDebugServer implements IDebugServer {
         }
         activeSessions.clear();
 
-        if (this.executor != null) {
-            this.executor.shutdownNow();
-            this.executor = null;
-        }
+        shutdownExecutor(this.listenerExecutor);
+        this.listenerExecutor = null;
+        shutdownExecutor(this.handshakeExecutor);
+        this.handshakeExecutor = null;
+        shutdownExecutor(this.sessionExecutor);
+        this.sessionExecutor = null;
     }
 
     int getPendingListenerCount() {
@@ -201,45 +240,95 @@ public class JavaDebugServer implements IDebugServer {
 
     private synchronized void ensureRunning() {
         stopped.set(false);
-        getOrCreateExecutor();
+        getOrCreateListenerExecutor();
+        getOrCreateHandshakeExecutor();
+        getOrCreateSessionExecutor();
     }
 
-    private synchronized ExecutorService getOrCreateExecutor() {
-        if (this.executor == null || this.executor.isShutdown()) {
-            ThreadFactory threadFactory = runnable -> {
-                Thread thread = new Thread(runnable, "Java Debug Session-" + THREAD_COUNTER.getAndIncrement());
-                thread.setDaemon(true);
-                return thread;
-            };
-            this.executor = new ThreadPoolExecutor(
-                    0,
-                    this.maxConcurrentTasks,
-                    30L,
-                    TimeUnit.SECONDS,
-                    new SynchronousQueue<>(),
-                    threadFactory);
+    private synchronized ExecutorService getOrCreateListenerExecutor() {
+        if (this.listenerExecutor == null || this.listenerExecutor.isShutdown()) {
+            this.listenerExecutor = createBoundedExecutor("Java Debug Listener-", this.maxConcurrentListeners);
         }
-        return this.executor;
+        return this.listenerExecutor;
+    }
+
+    private synchronized ExecutorService getOrCreateHandshakeExecutor() {
+        if (this.handshakeExecutor == null || this.handshakeExecutor.isShutdown()) {
+            this.handshakeExecutor = createBoundedExecutor("Java Debug Handshake-", this.maxConcurrentHandshakes);
+        }
+        return this.handshakeExecutor;
+    }
+
+    private synchronized ExecutorService getOrCreateSessionExecutor() {
+        if (this.sessionExecutor == null || this.sessionExecutor.isShutdown()) {
+            this.sessionExecutor = createBoundedExecutor("Java Debug Session-", this.maxConcurrentSessions);
+        }
+        return this.sessionExecutor;
+    }
+
+    private static ExecutorService createBoundedExecutor(String threadPrefix, int maxThreads) {
+        ThreadFactory threadFactory = runnable -> {
+            Thread thread = new Thread(runnable, threadPrefix + THREAD_COUNTER.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        };
+        return new ThreadPoolExecutor(
+                0,
+                maxThreads,
+                30L,
+                TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                threadFactory);
+    }
+
+    private static void shutdownExecutor(ExecutorService pool) {
+        if (pool != null) {
+            pool.shutdownNow();
+        }
     }
 
     private void acceptAuthenticatedClientLoop(ServerSocket sessionListener, byte[] expectedHandshake) {
+        Semaphore candidateSlots = new Semaphore(maxCandidatesPerListener);
         AtomicBoolean claimed = new AtomicBoolean(false);
         Set<Socket> pendingCandidates = ConcurrentHashMap.newKeySet();
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(acceptTimeoutMs);
         try {
             while (!claimed.get() && !stopped.get() && !sessionListener.isClosed()) {
-                long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-                if (remainingMs <= 0) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0) {
                     break;
                 }
-                int waitMs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, remainingMs));
+                long acquireWaitMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
+                boolean acquired;
+                try {
+                    acquired = candidateSlots.tryAcquire(acquireWaitMs, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interruptedEx) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                if (!acquired) {
+                    break;
+                }
+                if (claimed.get() || stopped.get() || sessionListener.isClosed()) {
+                    candidateSlots.release();
+                    break;
+                }
+
+                remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    candidateSlots.release();
+                    break;
+                }
+                int waitMs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
                 Socket candidate;
                 try {
                     sessionListener.setSoTimeout(waitMs);
                     candidate = sessionListener.accept();
                 } catch (SocketTimeoutException timeoutEx) {
+                    candidateSlots.release();
                     break;
                 } catch (IOException acceptEx) {
+                    candidateSlots.release();
                     if (!claimed.get() && !stopped.get() && !sessionListener.isClosed()) {
                         logger.log(Level.WARNING, String.format("Debug session accept failed: %s", acceptEx.toString()), acceptEx);
                     }
@@ -249,16 +338,30 @@ public class JavaDebugServer implements IDebugServer {
                 if (candidate.getInetAddress() == null || !candidate.getInetAddress().isLoopbackAddress()) {
                     logger.warning("Rejected non-loopback debug connection from " + candidate.getInetAddress());
                     closeQuietly(candidate);
+                    candidateSlots.release();
                     continue;
                 }
 
                 pendingCandidates.add(candidate);
+                if (claimed.get() || stopped.get()) {
+                    pendingCandidates.remove(candidate);
+                    closeQuietly(candidate);
+                    candidateSlots.release();
+                    break;
+                }
                 try {
-                    getOrCreateExecutor().execute(() ->
-                            handleAuthenticatedCandidate(sessionListener, candidate, expectedHandshake, claimed, pendingCandidates));
+                    getOrCreateHandshakeExecutor().execute(() ->
+                            handleAuthenticatedCandidate(
+                                    sessionListener,
+                                    candidate,
+                                    expectedHandshake,
+                                    claimed,
+                                    pendingCandidates,
+                                    candidateSlots));
                 } catch (RuntimeException rejectedEx) {
                     pendingCandidates.remove(candidate);
                     closeQuietly(candidate);
+                    candidateSlots.release();
                 }
             }
         } finally {
@@ -278,19 +381,22 @@ public class JavaDebugServer implements IDebugServer {
             Socket candidate,
             byte[] expectedHandshake,
             AtomicBoolean claimed,
-            Set<Socket> pendingCandidates) {
-        boolean wonSession = false;
+            Set<Socket> pendingCandidates,
+            Semaphore candidateSlots) {
+        boolean handedOffToSession = false;
+        boolean permitReleased = false;
         try {
+            if (claimed.get() || stopped.get()) {
+                return;
+            }
             candidate.setTcpNoDelay(true);
-            candidate.setSoTimeout(handshakeTimeoutMs);
-            if (!verifyAuthHandshake(candidate.getInputStream(), expectedHandshake)) {
+            if (!verifyAuthHandshake(candidate, expectedHandshake, handshakeTimeoutMs)) {
                 logger.warning("Rejected unauthenticated or invalid-token connection to Java Debug Server.");
                 return;
             }
             if (!claimed.compareAndSet(false, true) || stopped.get()) {
                 return;
             }
-            wonSession = true;
             pendingCandidates.remove(candidate);
             pendingListeners.remove(sessionListener);
             closeQuietly(sessionListener);
@@ -300,14 +406,21 @@ public class JavaDebugServer implements IDebugServer {
             pendingCandidates.clear();
 
             candidate.setSoTimeout(0);
-            runProtocolSession(candidate);
-        } catch (IOException e) {
-            if (wonSession && !stopped.get()) {
+            candidateSlots.release();
+            permitReleased = true;
+
+            getOrCreateSessionExecutor().execute(() -> runProtocolSession(candidate));
+            handedOffToSession = true;
+        } catch (IOException | RuntimeException e) {
+            if (claimed.get() && !stopped.get()) {
                 logger.log(Level.SEVERE, String.format("Authenticated debug session failed: %s", e.toString()), e);
             }
         } finally {
             pendingCandidates.remove(candidate);
-            if (!wonSession) {
+            if (!permitReleased) {
+                candidateSlots.release();
+            }
+            if (!handedOffToSession) {
                 closeQuietly(candidate);
             }
         }
@@ -315,6 +428,7 @@ public class JavaDebugServer implements IDebugServer {
 
     private void acceptLegacySingleClient(ServerSocket sessionListener) {
         Socket client = null;
+        boolean handedOffToSession = false;
         try {
             sessionListener.setSoTimeout(acceptTimeoutMs);
             client = sessionListener.accept();
@@ -322,23 +436,25 @@ public class JavaDebugServer implements IDebugServer {
             closeQuietly(sessionListener);
             if (client.getInetAddress() == null || !client.getInetAddress().isLoopbackAddress()) {
                 logger.warning("Rejected non-loopback connection to legacy Java Debug Server.");
-                closeQuietly(client);
                 return;
             }
             client.setTcpNoDelay(true);
             client.setSoTimeout(0);
-            runProtocolSession(client);
+            Socket acceptedClient = client;
+            getOrCreateSessionExecutor().execute(() -> runProtocolSession(acceptedClient));
+            handedOffToSession = true;
         } catch (SocketTimeoutException timeoutEx) {
             logger.warning("Timed out waiting for client connection on legacy loopback debug session.");
-            closeQuietly(client);
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             if (!stopped.get()) {
                 logger.log(Level.WARNING, String.format("Legacy debug session socket error: %s", e.toString()), e);
             }
-            closeQuietly(client);
         } finally {
             pendingListeners.remove(sessionListener);
             closeQuietly(sessionListener);
+            if (!handedOffToSession) {
+                closeQuietly(client);
+            }
         }
     }
 
@@ -369,11 +485,43 @@ public class JavaDebugServer implements IDebugServer {
         }
     }
 
+    static boolean verifyAuthHandshake(Socket candidate, byte[] expectedHandshake, int handshakeTimeoutMs) throws IOException {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(handshakeTimeoutMs);
+        return verifyAuthHandshake(
+                candidate.getInputStream(),
+                expectedHandshake,
+                deadlineNanos,
+                candidate::setSoTimeout);
+    }
+
     static boolean verifyAuthHandshake(InputStream inputStream, byte[] expectedHandshake) throws IOException {
+        return verifyAuthHandshake(inputStream, expectedHandshake, Long.MAX_VALUE, timeout -> {
+            // Stream-only unit helper has no socket timeout hook.
+        });
+    }
+
+    private static boolean verifyAuthHandshake(
+            InputStream inputStream,
+            byte[] expectedHandshake,
+            long deadlineNanos,
+            SocketTimeoutUpdater timeoutUpdater) throws IOException {
         ByteArrayOutputStream frameBuffer = new ByteArrayOutputStream(expectedHandshake.length);
         int state = 0;
         while (frameBuffer.size() < MAX_AUTH_FRAME_BYTES) {
-            int nextByte = inputStream.read();
+            if (deadlineNanos != Long.MAX_VALUE) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    return false;
+                }
+                int remainingMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+                timeoutUpdater.setSoTimeout(remainingMs);
+            }
+            int nextByte;
+            try {
+                nextByte = inputStream.read();
+            } catch (SocketTimeoutException timeoutEx) {
+                return false;
+            }
             if (nextByte < 0) {
                 return false;
             }
@@ -392,6 +540,11 @@ public class JavaDebugServer implements IDebugServer {
             }
         }
         return false;
+    }
+
+    @FunctionalInterface
+    private interface SocketTimeoutUpdater {
+        void setSoTimeout(int timeoutMs) throws IOException;
     }
 
     private static String generateAuthToken() {
