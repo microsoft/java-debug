@@ -158,11 +158,14 @@ public class AdvancedLaunchingConnector extends SocketLaunchingConnectorImpl imp
             } catch (IllegalConnectorArgumentsException | RuntimeException e) {
                 stopListeningQuietly(listenConnector, args);
                 if (outcomeClaimed.compareAndSet(false, true)) {
-                    terminateProcessBounded(process);
-                    closeStreamQuietly(process.getInputStream());
-                    closeStreamQuietly(process.getErrorStream());
+                    try {
+                        terminateProcessBounded(process);
+                        closeStreamQuietly(process.getInputStream());
+                        closeStreamQuietly(process.getErrorStream());
+                    } finally {
+                        result.completeExceptionally(e);
+                    }
                 }
-                result.completeExceptionally(e);
             } finally {
                 stopListeningQuietly(listenConnector, args);
             }
