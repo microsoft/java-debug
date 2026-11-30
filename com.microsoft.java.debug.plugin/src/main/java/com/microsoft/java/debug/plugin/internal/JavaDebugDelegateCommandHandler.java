@@ -13,6 +13,7 @@ package com.microsoft.java.debug.plugin.internal;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.ResourcesPlugin;
@@ -54,9 +55,7 @@ public class JavaDebugDelegateCommandHandler implements IDelegateCommandHandler 
     public Object executeCommand(String commandId, List<Object> arguments, IProgressMonitor progress) throws Exception {
         switch (commandId) {
             case DEBUG_STARTSESSION:
-                IDebugServer debugServer = JavaDebugServer.getInstance();
-                debugServer.start();
-                return debugServer.getPort();
+                return startDebugSession(arguments);
             case RESOLVE_CLASSPATH:
                 ResolveClasspathsHandler handler = new ResolveClasspathsHandler();
                 return handler.resolveClasspaths(arguments);
@@ -137,5 +136,47 @@ public class JavaDebugDelegateCommandHandler implements IDelegateCommandHandler 
 
         IJavaProject javaProject = unit.getJavaProject();
         return javaProject == null || javaProject.isOnClasspath(unit);
+    }
+
+    static Object startDebugSession(List<Object> arguments) throws Exception {
+        IDebugServer debugServer = JavaDebugServer.getInstance();
+        int requestedProtocolVersion = parseRequestedProtocolVersion(arguments);
+        if (requestedProtocolVersion >= JavaDebugServer.PROTOCOL_VERSION) {
+            return debugServer.startDebugSession();
+        }
+        if (Boolean.getBoolean(JavaDebugServer.ALLOW_UNAUTHENTICATED_LOOPBACK_PROPERTY)) {
+            return debugServer.startLegacyLoopbackSession();
+        }
+        throw new DebugException(
+                "Unauthenticated Java debug sessions are disabled. Upgrade the Java debugger client or pass protocolVersion >= 2.");
+    }
+
+    static int parseRequestedProtocolVersion(List<Object> arguments) {
+        if (arguments == null || arguments.isEmpty() || arguments.get(0) == null) {
+            return 1;
+        }
+        Object firstArg = arguments.get(0);
+        if (firstArg instanceof String) {
+            StartDebugSessionOptions options = JsonUtils.fromJson((String) firstArg, StartDebugSessionOptions.class);
+            return options != null ? options.protocolVersion : 1;
+        }
+        if (firstArg instanceof Map<?, ?>) {
+            Object rawVersion = ((Map<?, ?>) firstArg).get("protocolVersion");
+            if (rawVersion instanceof Number) {
+                return ((Number) rawVersion).intValue();
+            }
+            if (rawVersion instanceof String) {
+                try {
+                    return Integer.parseInt((String) rawVersion);
+                } catch (NumberFormatException ex) {
+                    return 1;
+                }
+            }
+        }
+        return 1;
+    }
+
+    static class StartDebugSessionOptions {
+        int protocolVersion = 1;
     }
 }

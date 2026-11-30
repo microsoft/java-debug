@@ -81,11 +81,31 @@ public class DebugAdapter implements IDebugAdapter {
         response.success = true;
 
         Command command = Command.parse(request.command);
-        Arguments cmdArgs = JsonUtils.fromJson(request.arguments, command.getArgumentType());
 
         if (debugContext.isVmTerminated() && command != Command.DISCONNECT) {
             return CompletableFuture.completedFuture(response);
         }
+        if (!debugContext.isInitialized()
+                && command != Command.INITIALIZE
+                && command != Command.DISCONNECT
+                && command != Command.UNSUPPORTED) {
+            final String errorMessage = String.format(
+                    "'%s' request is rejected since the debug session has not been initialized yet.", request.command);
+            logger.log(Level.SEVERE, errorMessage);
+            ErrorCode errorCode = ErrorCode.SESSION_NOT_INITIALIZED;
+            if (command == Command.LAUNCH) {
+                errorCode = ErrorCode.LAUNCH_FAILURE;
+            } else if (command == Command.ATTACH) {
+                errorCode = ErrorCode.ATTACH_FAILURE;
+            }
+            return AdapterUtils.createAsyncErrorResponse(response, errorCode, errorMessage);
+        }
+        if (debugContext.isInitialized() && command == Command.INITIALIZE) {
+            final String errorMessage = "'initialize' request is rejected since the debug session has already been initialized.";
+            logger.log(Level.SEVERE, errorMessage);
+            return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE, errorMessage);
+        }
+        Arguments cmdArgs = JsonUtils.fromJson(request.arguments, command.getArgumentType());
         List<IDebugRequestHandler> handlers = this.debugContext.getLaunchMode() == LaunchMode.DEBUG
                 ? requestHandlersForDebug.get(command) : requestHandlersForNoDebug.get(command);
         if (handlers != null && !handlers.isEmpty()) {

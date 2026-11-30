@@ -23,10 +23,13 @@ final class DebuggeeProcessHelper {
         Process debuggeeProcess = context.getDebuggeeProcess();
         if (debuggeeProcess != null) {
             debuggeeProcess.destroy();
-        } else if (context.getProcessId() > 0) {
-            Optional<ProcessHandle> debuggeeHandle = ProcessHandle.of(context.getProcessId());
-            if (debuggeeHandle.isPresent()) {
-                debuggeeHandle.get().destroy();
+        } else {
+            long pid = context.getProcessId();
+            if (pid > 0 && pid != ProcessHandle.current().pid()) {
+                Optional<ProcessHandle> debuggeeHandle = ProcessHandle.of(pid);
+                if (debuggeeHandle.isPresent()) {
+                    debuggeeHandle.get().destroy();
+                }
             }
         }
     }

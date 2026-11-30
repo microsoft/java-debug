@@ -1,0 +1,200 @@
+/*******************************************************************************
+ * Copyright (c) 2026 Microsoft Corporation and others.
+ * All rights reserved. This program and the accompanying materials
+ * are made available under the terms of the Eclipse Public License v1.0
+ * which accompanies this distribution, and is available at
+ * http://www.eclipse.org/legal/epl-v10.html
+ *
+ * Contributors:
+ *     Microsoft Corporation - initial API and implementation
+ *******************************************************************************/
+
+package com.microsoft.java.debug.plugin.internal;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ConnectException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Map;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import com.microsoft.java.debug.core.DebugException;
+
+public class JavaDebugServerTest {
+    private JavaDebugServer server;
+
+    @Before
+    public void setUp() {
+        server = new JavaDebugServer(JdtProviderContextFactory::createProviderContext, 2_000, 500);
+    }
+
+    @After
+    public void tearDown() {
+        if (server != null) {
+            server.stop();
+        }
+        System.clearProperty(JavaDebugServer.ALLOW_UNAUTHENTICATED_LOOPBACK_PROPERTY);
+    }
+
+    @Test
+    public void rejectsUnauthenticatedRawDapConnectionAndStillAcceptsValidClient() throws Exception {
+        Map<String, Object> descriptor = server.startDebugSession();
+        String host = (String) descriptor.get("host");
+        int port = ((Number) descriptor.get("port")).intValue();
+        String authToken = (String) descriptor.get("authToken");
+
+        assertEquals("127.0.0.1", host);
+        assertTrue(port > 0);
+        assertNotNull(authToken);
+        assertEquals(64, authToken.length());
+
+        // 1. Rogue unauthenticated client sends raw DAP initialize without token.
+        try (Socket unauthSocket = new Socket()) {
+            unauthSocket.connect(new InetSocketAddress(host, port), 1_000);
+            unauthSocket.setSoTimeout(1_000);
+            byte[] rawInit = buildDapFrame("{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{}}");
+            unauthSocket.getOutputStream().write(rawInit);
+            unauthSocket.getOutputStream().flush();
+            int read = unauthSocket.getInputStream().read();
+            assertEquals("Unauthenticated socket must be closed without emitting any DAP response.", -1, read);
+        }
+
+        // 2. Rogue stalled scanner holds an open socket without sending anything.
+        try (Socket stalledScanner = new Socket()) {
+            stalledScanner.connect(new InetSocketAddress(host, port), 1_000);
+
+            // 3. Legitimate client connects concurrently with auth header + initialize in one write.
+            try (Socket validClient = new Socket()) {
+                validClient.connect(new InetSocketAddress(host, port), 1_000);
+                validClient.setSoTimeout(2_000);
+
+                byte[] authBytes = (JavaDebugServer.AUTH_HEADER_PREFIX + authToken + "\r\n\r\n")
+                        .getBytes(StandardCharsets.US_ASCII);
+                byte[] initFrame = buildDapFrame(
+                        "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"adapterID\":\"java\"}}");
+                byte[] disconnectFrame = buildDapFrame(
+                        "{\"seq\":2,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{}}");
+
+                OutputStream out = validClient.getOutputStream();
+                ByteArrayOutputStream combined = new ByteArrayOutputStream();
+                combined.write(authBytes);
+                combined.write(initFrame);
+                out.write(combined.toByteArray());
+                out.flush();
+
+                String firstMessage = readSingleDapBody(validClient.getInputStream());
+                assertTrue("Expected initialize response/event, got: " + firstMessage,
+                        firstMessage.contains("\"initialize\"") || firstMessage.contains("\"initialized\""));
+
+                // Verify serverSocket closed immediately: even replaying the valid token on a 2nd connection fails.
+                assertPortClosed(host, port);
+
+                out.write(disconnectFrame);
+                out.flush();
+            }
+        }
+    }
+
+    @Test
+    public void closesUnusedSessionListenerAfterAcceptTimeout() throws Exception {
+        JavaDebugServer shortServer = new JavaDebugServer(JdtProviderContextFactory::createProviderContext, 250, 150);
+        try {
+            Map<String, Object> descriptor = shortServer.startDebugSession();
+            int port = ((Number) descriptor.get("port")).intValue();
+            Thread.sleep(500);
+            assertEquals(0, shortServer.getPendingListenerCount());
+            assertPortClosed("127.0.0.1", port);
+        } finally {
+            shortServer.stop();
+        }
+    }
+
+    @Test
+    public void legacyZeroArgStartSessionIsDisabledByDefault() throws Exception {
+        try {
+            JavaDebugDelegateCommandHandler.startDebugSession(Collections.emptyList());
+            fail("Expected DebugException when calling startDebugSession without protocolVersion >= 2.");
+        } catch (DebugException ex) {
+            assertTrue(ex.getMessage().contains("disabled"));
+        }
+    }
+
+    @Test
+    public void protocolVersionTwoCommandReturnsAuthenticatedSessionMap() throws Exception {
+        Object result = JavaDebugDelegateCommandHandler.startDebugSession(
+                Collections.singletonList("{\"protocolVersion\":2}"));
+        try {
+            assertTrue(result instanceof Map<?, ?>);
+            Map<?, ?> map = (Map<?, ?>) result;
+            assertEquals(2, ((Number) map.get("protocolVersion")).intValue());
+            assertEquals(64, ((String) map.get("authToken")).length());
+            assertTrue(((Number) map.get("port")).intValue() > 0);
+        } finally {
+            JavaDebugServer.shutdownInstance();
+        }
+    }
+
+    private static void assertPortClosed(String host, int port) throws InterruptedException {
+        for (int attempt = 0; attempt < 10; attempt++) {
+            try (Socket replay = new Socket()) {
+                replay.connect(new InetSocketAddress(host, port), 200);
+                Thread.sleep(50);
+            } catch (ConnectException expected) {
+                return;
+            } catch (IOException other) {
+                return;
+            }
+        }
+        fail("Expected session ServerSocket on port " + port + " to be closed.");
+    }
+
+    private static byte[] buildDapFrame(String json) {
+        byte[] body = json.getBytes(StandardCharsets.UTF_8);
+        byte[] header = ("Content-Length: " + body.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+        byte[] full = new byte[header.length + body.length];
+        System.arraycopy(header, 0, full, 0, header.length);
+        System.arraycopy(body, 0, full, header.length, body.length);
+        return full;
+    }
+
+    private static String readSingleDapBody(InputStream in) throws IOException {
+        ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+        int state = 0;
+        while (state < 4) {
+            int b = in.read();
+            if (b < 0) {
+                throw new IOException("Unexpected EOF while reading DAP response header.");
+            }
+            headerBuf.write(b);
+            if (b == '\r' && (state == 0 || state == 2)) {
+                state++;
+            } else if (b == '\n' && (state == 1 || state == 3)) {
+                state++;
+            } else if (b == '\r') {
+                state = 1;
+            } else {
+                state = 0;
+            }
+        }
+        String header = headerBuf.toString(StandardCharsets.US_ASCII);
+        String prefix = "Content-Length: ";
+        int idx = header.indexOf(prefix);
+        int end = header.indexOf("\r\n", idx);
+        int length = Integer.parseInt(header.substring(idx + prefix.length(), end).trim());
+        byte[] body = in.readNBytes(length);
+        return new String(body, StandardCharsets.UTF_8);
+    }
+}

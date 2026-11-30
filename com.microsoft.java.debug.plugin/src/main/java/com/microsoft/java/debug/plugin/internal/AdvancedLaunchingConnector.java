@@ -82,7 +82,7 @@ public class AdvancedLaunchingConnector extends SocketLaunchingConnectorImpl imp
             // do nothing.
         }
 
-        SocketListeningConnectorImpl listenConnector = new SocketListeningConnectorImpl(
+        SocketListeningConnectorImpl listenConnector = new LoopbackSocketListeningConnector(
                 virtualMachineManager());
         Map<String, Connector.Argument> args = listenConnector.defaultArguments();
         ((Connector.IntegerArgument) args.get("timeout")).setValue(ACCEPT_TIMEOUT); //$NON-NLS-1$
@@ -91,7 +91,17 @@ public class AdvancedLaunchingConnector extends SocketLaunchingConnectorImpl imp
         String[] cmds = constructLaunchCommand(connectionArgs, address);
 
         /* Launch the Java process */
-        final Process process = Runtime.getRuntime().exec(cmds, envVars, workingDir);
+        final Process process;
+        try {
+            process = Runtime.getRuntime().exec(cmds, envVars, workingDir);
+        } catch (IOException | RuntimeException ex) {
+            try {
+                listenConnector.stopListening(args);
+            } catch (IOException closeEx) {
+                // ignore cleanup failure
+            }
+            throw ex;
+        }
 
         /* A Future that will be completed if we successfully connect to the launched process, or
            will fail with an Exception if we do not.
@@ -127,6 +137,12 @@ public class AdvancedLaunchingConnector extends SocketLaunchingConnectorImpl imp
                 ));
             } catch (RuntimeException e) {
                 result.completeExceptionally(e);
+            } finally {
+                try {
+                    listenConnector.stopListening(args);
+                } catch (IOException e) {
+                    /* Ignore */
+                }
             }
         });
 

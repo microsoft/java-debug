@@ -34,6 +34,7 @@ public class JavaDebuggerServerPlugin implements BundleActivator {
 
     @Override
     public void stop(BundleContext context) throws Exception {
+        JavaDebugServer.shutdownInstance();
         LogUtils.cleanupHandlers();
     }
 
