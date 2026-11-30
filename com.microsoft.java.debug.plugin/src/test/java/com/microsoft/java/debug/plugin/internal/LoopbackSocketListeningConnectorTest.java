@@ -33,9 +33,14 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.jdi.internal.VirtualMachineManagerImpl;
+import org.eclipse.jdi.internal.connect.SocketListeningConnectorImpl;
 import org.junit.Test;
 
+import com.microsoft.java.debug.core.DebugUtility;
+import com.microsoft.java.debug.core.LaunchException;
 import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.connect.Connector;
 import com.sun.jdi.connect.IllegalConnectorArgumentsException;
@@ -326,6 +331,74 @@ public class LoopbackSocketListeningConnectorTest {
                     assertArrayEquals(packetB, received.get(0));
                     assertArrayEquals(packetA, received.get(1));
                 }
+            }
+        }
+    }
+
+    @Test
+    public void launchTerminatesRunningDebuggeePromptlyAfterAcceptHandshakeFailure() throws Exception {
+        VirtualMachineManagerImpl vmManager = new AdvancedVirtualMachineManager();
+        AtomicBoolean listenerStopped = new AtomicBoolean(false);
+        Socket[] heldSocketRef = new Socket[1];
+
+        AdvancedLaunchingConnector connector = new AdvancedLaunchingConnector(vmManager) {
+            @Override
+            SocketListeningConnectorImpl createListeningConnector() {
+                return new SocketListeningConnectorImpl(vmManager) {
+                    private ServerSocket serverSocket;
+
+                    @Override
+                    public String startListening(Map<String, ? extends Connector.Argument> args) throws IOException {
+                        this.serverSocket = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
+                        return "127.0.0.1:" + this.serverSocket.getLocalPort();
+                    }
+
+                    @Override
+                    public VirtualMachine accept(Map<String, ? extends Connector.Argument> args) throws IOException {
+                        this.serverSocket.setSoTimeout(10_000);
+                        // Hold the debuggee's socket open past stopListening() so the launched JVM stays alive
+                        // with open stdout/stderr pipes unless terminateProcessBounded() kills it.
+                        heldSocketRef[0] = this.serverSocket.accept();
+                        throw new IOException("Simulated malformed JDWP handshake");
+                    }
+
+                    @Override
+                    public void stopListening(Map<String, ? extends Connector.Argument> args) throws IOException {
+                        listenerStopped.set(true);
+                        if (this.serverSocket != null) {
+                            this.serverSocket.close();
+                        }
+                    }
+                };
+            }
+        };
+
+        Map<String, Connector.Argument> launchArgs = connector.defaultArguments();
+        launchArgs.get(DebugUtility.HOME).setValue(System.getProperty("java.home"));
+        launchArgs.get(DebugUtility.EXEC).setValue(File.separatorChar == '\\' ? "java.exe" : "java");
+        launchArgs.get(DebugUtility.SUSPEND).setValue("true");
+        launchArgs.get(DebugUtility.MAIN).setValue("-version");
+
+        try {
+            CompletableFuture<LaunchException> failureFuture = CompletableFuture.supplyAsync(() -> {
+                try {
+                    connector.launch(launchArgs);
+                    throw new AssertionError("Expected LaunchException when accept() fails");
+                } catch (LaunchException expected) {
+                    return expected;
+                } catch (Exception unexpected) {
+                    throw new RuntimeException(unexpected);
+                }
+            });
+
+            LaunchException launchEx = failureFuture.get(10, TimeUnit.SECONDS);
+            assertNotNull(launchEx.getCause());
+            assertTrue(listenerStopped.get());
+            assertNotNull(launchEx.process());
+            assertFalse("Launched process should be terminated on handshake failure", launchEx.process().isAlive());
+        } finally {
+            if (heldSocketRef[0] != null) {
+                heldSocketRef[0].close();
             }
         }
     }

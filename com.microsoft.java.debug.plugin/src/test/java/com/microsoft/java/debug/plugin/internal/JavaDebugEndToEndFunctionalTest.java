@@ -429,11 +429,24 @@ public class JavaDebugEndToEndFunctionalTest {
                 javaSource.toAbsolutePath().toString())
                 .redirectErrorStream(true)
                 .start();
-        String output;
-        try (InputStream in = proc.getInputStream()) {
-            output = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        CompletableFuture<String> outputFuture = new CompletableFuture<>();
+        Thread drainThread = new Thread(() -> {
+            try (InputStream in = proc.getInputStream()) {
+                outputFuture.complete(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+            } catch (IOException ex) {
+                outputFuture.complete(ex.toString());
+            }
+        }, "JavaDebugTest-JavacDrain");
+        drainThread.setDaemon(true);
+        drainThread.start();
+        boolean finished = proc.waitFor(15, TimeUnit.SECONDS);
+        if (!finished) {
+            proc.destroyForcibly();
+            proc.waitFor(5, TimeUnit.SECONDS);
+            proc.getInputStream().close();
         }
-        assertTrue("javac timed out", proc.waitFor(15, TimeUnit.SECONDS));
+        String output = outputFuture.get(5, TimeUnit.SECONDS);
+        assertTrue("javac timed out: " + output, finished);
         assertEquals("javac failed: " + output, 0, proc.exitValue());
     }
 
