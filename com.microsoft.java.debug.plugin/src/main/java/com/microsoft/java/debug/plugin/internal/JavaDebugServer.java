@@ -63,6 +63,7 @@ public class JavaDebugServer implements IDebugServer {
     private final Supplier<IProviderContext> providerContextFactory;
     private final int acceptTimeoutMs;
     private final int handshakeTimeoutMs;
+    private final int maxConcurrentTasks;
     private final Set<ServerSocket> pendingListeners = ConcurrentHashMap.newKeySet();
     private final Set<ActiveSession> activeSessions = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean stopped = new AtomicBoolean(false);
@@ -73,9 +74,18 @@ public class JavaDebugServer implements IDebugServer {
     }
 
     JavaDebugServer(Supplier<IProviderContext> providerContextFactory, int acceptTimeoutMs, int handshakeTimeoutMs) {
+        this(providerContextFactory, acceptTimeoutMs, handshakeTimeoutMs, MAX_CONCURRENT_TASKS);
+    }
+
+    JavaDebugServer(
+            Supplier<IProviderContext> providerContextFactory,
+            int acceptTimeoutMs,
+            int handshakeTimeoutMs,
+            int maxConcurrentTasks) {
         this.providerContextFactory = providerContextFactory;
         this.acceptTimeoutMs = acceptTimeoutMs;
         this.handshakeTimeoutMs = handshakeTimeoutMs;
+        this.maxConcurrentTasks = maxConcurrentTasks;
     }
 
     /**
@@ -114,7 +124,13 @@ public class JavaDebugServer implements IDebugServer {
         int port = sessionListener.getLocalPort();
         String host = bindAddress.getHostAddress();
 
-        getOrCreateExecutor().execute(() -> acceptAuthenticatedClientLoop(sessionListener, expectedHandshake));
+        try {
+            getOrCreateExecutor().execute(() -> acceptAuthenticatedClientLoop(sessionListener, expectedHandshake));
+        } catch (RuntimeException ex) {
+            pendingListeners.remove(sessionListener);
+            closeQuietly(sessionListener);
+            throw ex;
+        }
 
         Map<String, Object> descriptor = new LinkedHashMap<>();
         descriptor.put("host", host);
@@ -136,7 +152,13 @@ public class JavaDebugServer implements IDebugServer {
         pendingListeners.add(sessionListener);
         int port = sessionListener.getLocalPort();
 
-        getOrCreateExecutor().execute(() -> acceptLegacySingleClient(sessionListener));
+        try {
+            getOrCreateExecutor().execute(() -> acceptLegacySingleClient(sessionListener));
+        } catch (RuntimeException ex) {
+            pendingListeners.remove(sessionListener);
+            closeQuietly(sessionListener);
+            throw ex;
+        }
         return port;
     }
 
@@ -191,7 +213,7 @@ public class JavaDebugServer implements IDebugServer {
             };
             this.executor = new ThreadPoolExecutor(
                     0,
-                    MAX_CONCURRENT_TASKS,
+                    this.maxConcurrentTasks,
                     30L,
                     TimeUnit.SECONDS,
                     new SynchronousQueue<>(),

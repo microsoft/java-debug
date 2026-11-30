@@ -11,13 +11,17 @@
 
 package com.microsoft.java.debug.plugin.internal;
 
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.io.DataOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.file.Paths;
 import java.util.Map;
@@ -123,6 +127,67 @@ public class LoopbackSocketListeningConnectorTest {
             if (debuggee != null && debuggee.isAlive()) {
                 debuggee.destroyForcibly();
             }
+        }
+    }
+
+    @Test
+    public void rejectsOversizedJdwpPacketAndClosesConnection() throws Exception {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        try (ServerSocket server = new ServerSocket(0, 1, loopback);
+                Socket peer = new Socket()) {
+            peer.connect(new InetSocketAddress(loopback, server.getLocalPort()), 1_000);
+            try (Socket accepted = server.accept()) {
+                LoopbackSocketListeningConnector.LoopbackSocketConnection connection =
+                        new LoopbackSocketListeningConnector.LoopbackSocketConnection(
+                                accepted, accepted.getInputStream(), accepted.getOutputStream());
+                DataOutputStream out = new DataOutputStream(peer.getOutputStream());
+                out.writeInt(Integer.MAX_VALUE);
+                out.flush();
+
+                try {
+                    connection.readPacket();
+                    fail("Expected IOException for oversized JDWP packet length.");
+                } catch (IOException expected) {
+                    assertTrue(expected.getMessage().contains("exceeds maximum allowed length"));
+                }
+                assertFalse("Connection must be closed after oversized packet rejection.", connection.isOpen());
+            }
+        }
+    }
+
+    @Test
+    public void enforcesAbsoluteHandshakeDeadlineAgainstSlowDripPeer() throws Exception {
+        AdvancedVirtualMachineManager vmManager = new AdvancedVirtualMachineManager();
+        LoopbackSocketListeningConnector connector = new LoopbackSocketListeningConnector(vmManager);
+        Map<String, Connector.Argument> args = connector.defaultArguments();
+        ((Connector.IntegerArgument) args.get(LoopbackSocketListeningConnector.ARG_TIMEOUT)).setValue(200);
+
+        String listenAddress = connector.startListening(args);
+        int port = Integer.parseInt(listenAddress.substring("127.0.0.1:".length()));
+        CompletableFuture<Void> dripClient = CompletableFuture.runAsync(() -> {
+            try (Socket slowPeer = new Socket()) {
+                slowPeer.connect(new InetSocketAddress("127.0.0.1", port), 1_000);
+                byte[] partial = "JDWP-Handshake".getBytes();
+                for (byte b : partial) {
+                    slowPeer.getOutputStream().write(b);
+                    slowPeer.getOutputStream().flush();
+                    Thread.sleep(70);
+                }
+            } catch (Exception ignored) {
+                // Expected once server closes socket at absolute deadline.
+            }
+        });
+
+        long startNanos = System.nanoTime();
+        try {
+            connector.accept(args);
+            fail("Expected TransportTimeoutException for slow-drip JDWP handshake.");
+        } catch (TransportTimeoutException expected) {
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertTrue("Expected handshake deadline near 200ms, took " + elapsedMs + "ms", elapsedMs < 900);
+        } finally {
+            connector.stopListening(args);
+            dripClient.get(2, TimeUnit.SECONDS);
         }
     }
 }

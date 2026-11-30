@@ -27,6 +27,7 @@ import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.RejectedExecutionException;
 
 import org.junit.After;
 import org.junit.Before;
@@ -113,6 +114,32 @@ public class JavaDebugServerTest {
             assertPortClosed("127.0.0.1", port);
         } finally {
             shortServer.stop();
+        }
+    }
+
+    @Test
+    public void closesListenerWhenExecutorSubmissionIsRejected() throws Exception {
+        JavaDebugServer singleSlotServer = new JavaDebugServer(
+                JdtProviderContextFactory::createProviderContext, 5_000, 1_000, 1);
+        try {
+            singleSlotServer.startDebugSession();
+            assertEquals(1, singleSlotServer.getPendingListenerCount());
+
+            try {
+                singleSlotServer.startDebugSession();
+                fail("Expected RejectedExecutionException when executor capacity is saturated.");
+            } catch (RejectedExecutionException expected) {
+                assertEquals(1, singleSlotServer.getPendingListenerCount());
+            }
+
+            try {
+                singleSlotServer.startLegacyLoopbackSession();
+                fail("Expected RejectedExecutionException when legacy submission is saturated.");
+            } catch (RejectedExecutionException expected) {
+                assertEquals(1, singleSlotServer.getPendingListenerCount());
+            }
+        } finally {
+            singleSlotServer.stop();
         }
     }
 
