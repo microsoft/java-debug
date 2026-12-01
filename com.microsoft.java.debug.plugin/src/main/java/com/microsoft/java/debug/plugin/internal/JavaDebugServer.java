@@ -47,13 +47,14 @@ import com.microsoft.java.debug.core.adapter.ProtocolServer;
 public class JavaDebugServer implements IDebugServer {
     public static final String AUTH_HEADER_PREFIX = "JavaDebug-Auth: ";
     public static final String ALLOW_UNAUTHENTICATED_LOOPBACK_PROPERTY = "java.debug.allowUnauthenticatedLoopback";
+    public static final String HANDSHAKE_TIMEOUT_PROPERTY = "java.debug.dap.handshakeTimeoutMs";
     public static final int PROTOCOL_VERSION = 2;
+    static final int DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
 
     private static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final int AUTH_TOKEN_BYTES = 32;
     private static final int DEFAULT_ACCEPT_TIMEOUT_MS = 30_000;
-    private static final int DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
     private static final int MAX_AUTH_FRAME_BYTES = 256;
     private static final int SESSION_BACKLOG = 8;
     private static final int DEFAULT_MAX_CONCURRENT_LISTENERS = 64;
@@ -79,7 +80,7 @@ public class JavaDebugServer implements IDebugServer {
     private ExecutorService sessionExecutor;
 
     private JavaDebugServer() {
-        this(JdtProviderContextFactory::createProviderContext, DEFAULT_ACCEPT_TIMEOUT_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS);
+        this(JdtProviderContextFactory::createProviderContext, DEFAULT_ACCEPT_TIMEOUT_MS, 0);
     }
 
     JavaDebugServer(Supplier<IProviderContext> providerContextFactory, int acceptTimeoutMs, int handshakeTimeoutMs) {
@@ -390,7 +391,7 @@ public class JavaDebugServer implements IDebugServer {
                 return;
             }
             candidate.setTcpNoDelay(true);
-            if (!verifyAuthHandshake(candidate, expectedHandshake, handshakeTimeoutMs)) {
+            if (!verifyAuthHandshake(candidate, expectedHandshake, effectiveHandshakeTimeoutMs())) {
                 logger.warning("Rejected unauthenticated or invalid-token connection to Java Debug Server.");
                 return;
             }
@@ -483,6 +484,18 @@ public class JavaDebugServer implements IDebugServer {
             closeQuietly(connection);
             logger.info("Debug connection closed");
         }
+    }
+
+    static int resolveHandshakeTimeoutMs() {
+        Integer configured = Integer.getInteger(HANDSHAKE_TIMEOUT_PROPERTY);
+        if (configured != null && configured > 0) {
+            return configured;
+        }
+        return DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    }
+
+    private int effectiveHandshakeTimeoutMs() {
+        return handshakeTimeoutMs > 0 ? handshakeTimeoutMs : resolveHandshakeTimeoutMs();
     }
 
     static boolean verifyAuthHandshake(Socket candidate, byte[] expectedHandshake, int handshakeTimeoutMs) throws IOException {

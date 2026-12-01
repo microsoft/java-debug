@@ -22,6 +22,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -29,6 +30,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.eclipse.jdi.internal.VirtualMachineManagerImpl;
 import org.eclipse.jdi.internal.connect.SocketListeningConnectorImpl;
 
+import com.microsoft.java.debug.core.UsageDataSession;
 import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.connect.Connector;
 import com.sun.jdi.connect.IllegalConnectorArgumentsException;
@@ -46,10 +48,11 @@ public class LoopbackSocketListeningConnector extends SocketListeningConnectorIm
     public static final String ARG_TIMEOUT = "timeout";
     public static final String ARG_LOCAL_ADDRESS = "localAddress";
     public static final String MAX_JDWP_PACKET_PROPERTY = "java.debug.jdwp.maxPacketBytes";
+    public static final String HANDSHAKE_TIMEOUT_PROPERTY = "java.debug.jdwp.handshakeTimeoutMs";
     static final int DEFAULT_MAX_JDWP_PACKET_LENGTH = 64 * 1024 * 1024;
+    static final int DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000;
     private static final String DEFAULT_LOOPBACK_ADDRESS = "127.0.0.1";
     private static final byte[] JDWP_HANDSHAKE = "JDWP-Handshake".getBytes(StandardCharsets.US_ASCII);
-    private static final int DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000;
     private static final int MIN_JDWP_PACKET_LENGTH = 11;
 
     private final Object socketLock = new Object();
@@ -132,8 +135,7 @@ public class LoopbackSocketListeningConnector extends SocketListeningConnectorIm
             }
 
             clientSocket.setTcpNoDelay(true);
-            int handshakeTimeout = timeout > 0
-                    ? Math.min(timeout, DEFAULT_HANDSHAKE_TIMEOUT_MS) : DEFAULT_HANDSHAKE_TIMEOUT_MS;
+            int handshakeTimeout = resolveHandshakeTimeoutMs(timeout);
             performJdwpHandshake(clientSocket, handshakeTimeout);
 
             Connection connection = new LoopbackSocketConnection(
@@ -224,37 +226,73 @@ public class LoopbackSocketListeningConnector extends SocketListeningConnectorIm
 
     private static void performJdwpHandshake(Socket socket, int timeoutMs) throws IOException {
         int boundedTimeoutMs = Math.max(1, timeoutMs);
-        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs);
-        socket.setSoTimeout(boundedTimeoutMs);
-        InputStream in = socket.getInputStream();
-        OutputStream out = socket.getOutputStream();
-        // Per the JDWP specification, the debugger side always sends "JDWP-Handshake"
-        // first (even when acting as the TCP listening server), and the target VM replies.
-        out.write(JDWP_HANDSHAKE);
-        out.flush();
-        byte[] received = new byte[JDWP_HANDSHAKE.length];
-        int offset = 0;
+        long startNanos = System.nanoTime();
+        long deadlineNanos = startNanos + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs);
+        String outcome = "io_error";
         try {
-            while (offset < received.length) {
-                long remainingNanos = deadlineNanos - System.nanoTime();
-                if (remainingNanos <= 0) {
-                    throw new TransportTimeoutException("Timed out waiting for JDWP handshake.");
+            socket.setSoTimeout(boundedTimeoutMs);
+            InputStream in = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+            // Per the JDWP specification, the debugger side always sends "JDWP-Handshake"
+            // first (even when acting as the TCP listening server), and the target VM replies.
+            out.write(JDWP_HANDSHAKE);
+            out.flush();
+            byte[] received = new byte[JDWP_HANDSHAKE.length];
+            int offset = 0;
+            try {
+                while (offset < received.length) {
+                    long remainingNanos = deadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0) {
+                        outcome = "timeout";
+                        throw new TransportTimeoutException("Timed out waiting for JDWP handshake.");
+                    }
+                    int remainingMs = (int) Math.max(
+                            1L,
+                            Math.min(Integer.MAX_VALUE, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+                    socket.setSoTimeout(remainingMs);
+                    int read = in.read(received, offset, received.length - offset);
+                    if (read < 0) {
+                        outcome = "eof";
+                        throw new IOException("Unexpected EOF during JDWP handshake.");
+                    }
+                    offset += read;
                 }
-                int remainingMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
-                socket.setSoTimeout(remainingMs);
-                int read = in.read(received, offset, received.length - offset);
-                if (read < 0) {
-                    throw new IOException("Unexpected EOF during JDWP handshake.");
-                }
-                offset += read;
+            } catch (SocketTimeoutException e) {
+                outcome = "timeout";
+                throw new TransportTimeoutException("Timed out waiting for JDWP handshake.");
             }
-        } catch (SocketTimeoutException e) {
-            throw new TransportTimeoutException("Timed out waiting for JDWP handshake.");
+            if (!Arrays.equals(JDWP_HANDSHAKE, received)) {
+                outcome = "invalid";
+                throw new IOException("Received invalid JDWP handshake.");
+            }
+            socket.setSoTimeout(0);
+            outcome = "success";
+        } finally {
+            long durationMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+            recordJdwpHandshakeUsage(outcome, durationMs, boundedTimeoutMs);
         }
-        if (!Arrays.equals(JDWP_HANDSHAKE, received)) {
-            throw new IOException("Received invalid JDWP handshake.");
+    }
+
+    private static void recordJdwpHandshakeUsage(String outcome, long durationMs, int timeoutMs) {
+        try {
+            Map<String, Object> data = new HashMap<>();
+            data.put("outcome", outcome);
+            data.put("duration", durationMs);
+            data.put("timeoutMs", String.valueOf(timeoutMs));
+            UsageDataSession.recordInfo("jdwp handshake", data);
+        } catch (RuntimeException ex) {
+            // Telemetry must never interfere with JDWP handshake execution.
         }
-        socket.setSoTimeout(0);
+    }
+
+    static int resolveHandshakeTimeoutMs(int acceptTimeoutMs) {
+        Integer configured = Integer.getInteger(HANDSHAKE_TIMEOUT_PROPERTY);
+        if (configured != null && configured > 0) {
+            return configured;
+        }
+        return acceptTimeoutMs > 0
+                ? Math.min(acceptTimeoutMs, DEFAULT_HANDSHAKE_TIMEOUT_MS)
+                : DEFAULT_HANDSHAKE_TIMEOUT_MS;
     }
 
     static int resolveMaxJdwpPacketLength() {

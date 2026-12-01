@@ -52,6 +52,7 @@ public class JavaDebugServerTest {
             server.stop();
         }
         System.clearProperty(JavaDebugServer.ALLOW_UNAUTHENTICATED_LOOPBACK_PROPERTY);
+        System.clearProperty(JavaDebugServer.HANDSHAKE_TIMEOUT_PROPERTY);
     }
 
     @Test
@@ -277,6 +278,54 @@ public class JavaDebugServerTest {
             assertTrue(((Number) map.get("port")).intValue() > 0);
         } finally {
             JavaDebugServer.shutdownInstance();
+        }
+    }
+
+    @Test
+    public void resolvesAuthHandshakeTimeoutFromSystemPropertyWithFallback() {
+        System.clearProperty(JavaDebugServer.HANDSHAKE_TIMEOUT_PROPERTY);
+        assertEquals(JavaDebugServer.DEFAULT_HANDSHAKE_TIMEOUT_MS, JavaDebugServer.resolveHandshakeTimeoutMs());
+
+        System.setProperty(JavaDebugServer.HANDSHAKE_TIMEOUT_PROPERTY, "12345");
+        assertEquals(12_345, JavaDebugServer.resolveHandshakeTimeoutMs());
+
+        System.setProperty(JavaDebugServer.HANDSHAKE_TIMEOUT_PROPERTY, "0");
+        assertEquals(JavaDebugServer.DEFAULT_HANDSHAKE_TIMEOUT_MS, JavaDebugServer.resolveHandshakeTimeoutMs());
+
+        System.setProperty(JavaDebugServer.HANDSHAKE_TIMEOUT_PROPERTY, "-100");
+        assertEquals(JavaDebugServer.DEFAULT_HANDSHAKE_TIMEOUT_MS, JavaDebugServer.resolveHandshakeTimeoutMs());
+
+        System.setProperty(JavaDebugServer.HANDSHAKE_TIMEOUT_PROPERTY, "not-a-number");
+        assertEquals(JavaDebugServer.DEFAULT_HANDSHAKE_TIMEOUT_MS, JavaDebugServer.resolveHandshakeTimeoutMs());
+    }
+
+    @Test
+    public void appliesAuthHandshakeTimeoutSystemPropertyOverrideWhenUsingDefaultTimeout() throws Exception {
+        System.setProperty(JavaDebugServer.HANDSHAKE_TIMEOUT_PROPERTY, "200");
+        JavaDebugServer dynamicTimeoutServer = new JavaDebugServer(
+                JdtProviderContextFactory::createProviderContext, 5_000, 0);
+        try {
+            Map<String, Object> descriptor = dynamicTimeoutServer.startDebugSession();
+            String host = (String) descriptor.get("host");
+            int port = ((Number) descriptor.get("port")).intValue();
+            String authToken = (String) descriptor.get("authToken");
+
+            long startNanos = System.nanoTime();
+            try (Socket stalledClient = new Socket()) {
+                stalledClient.connect(new InetSocketAddress(host, port), 1_000);
+                stalledClient.setSoTimeout(1_500);
+                int read = stalledClient.getInputStream().read();
+                assertEquals(-1, read);
+            } catch (SocketException ignored) {
+                // Expected TCP RST on platforms with unread bytes.
+            }
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertTrue("Expected auth handshake property override near 200ms, took " + elapsedMs + "ms",
+                    elapsedMs < 1_200);
+
+            authenticateAndDisconnect(host, port, authToken);
+        } finally {
+            dynamicTimeoutServer.stop();
         }
     }
 
