@@ -69,13 +69,23 @@ public class LaunchWithDebuggingDelegate implements ILaunchDelegate {
         vmHandler.setVmProvider(vmProvider);
         final String launchInTerminalErrorFormat = "Failed to launch debuggee in terminal. Reason: %s";
 
+        ListeningConnector listenConnector = null;
+        Map<String, Connector.Argument> args = null;
+        boolean listenerStarted = false;
         try {
             List<ListeningConnector> connectors = vmProvider.getVirtualMachineManager().listeningConnectors();
-            ListeningConnector listenConnector = connectors.get(0);
-            Map<String, Connector.Argument> args = listenConnector.defaultArguments();
+            listenConnector = connectors.get(0);
+            args = listenConnector.defaultArguments();
             ((Connector.IntegerArgument) args.get("timeout")).setValue(ATTACH_TERMINAL_TIMEOUT);
+            Connector.Argument localAddress = args.get("localAddress");
+            if (localAddress != null) {
+                localAddress.setValue("127.0.0.1");
+            }
             String address = listenConnector.startListening(args);
+            listenerStarted = true;
 
+            final ListeningConnector activeConnector = listenConnector;
+            final Map<String, Connector.Argument> activeArgs = args;
             final String[] names = launchArguments.mainClass.split("[/\\.]");
             final String terminalName = "Debug: " + names[names.length - 1];
             String[] cmds = LaunchRequestHandler.constructLaunchCommands(launchArguments, false, address);
@@ -102,81 +112,89 @@ public class LaunchWithDebuggingDelegate implements ILaunchDelegate {
             // the local .m2 repository path, it may exceed the limit.
             context.getProtocolServer().sendRequest(request, RUNINTERMINAL_TIMEOUT)
                 .whenComplete((runResponse, ex) -> {
-                    if (runResponse != null) {
-                        if (runResponse.success) {
-                            try {
+                    try {
+                        if (runResponse != null) {
+                            if (runResponse.success) {
                                 try {
-                                    RunInTerminalResponseBody terminalResponse = JsonUtils.fromJson(
-                                        JsonUtils.toJson(runResponse.body), RunInTerminalResponseBody.class);
-                                    context.setProcessId(terminalResponse.processId);
-                                    context.setShellProcessId(terminalResponse.shellProcessId);
-                                } catch (JsonSyntaxException e) {
-                                    logger.severe("Failed to resolve runInTerminal response: " + e.toString());
-                                }
-                                VirtualMachine vm = listenConnector.accept(args);
-                                vmHandler.connectVirtualMachine(vm);
-                                context.setDebugSession(new DebugSession(vm));
-                                logger.info("Launching debuggee in terminal console succeeded.");
-                                if (context.getShellProcessId() > 0) {
-                                    ProcessHandle debuggeeProcess = LaunchUtils.findJavaProcessInTerminalShell(context.getShellProcessId(), cmds[0], 0);
-                                    if (debuggeeProcess != null) {
-                                        context.setProcessId(debuggeeProcess.pid());
+                                    try {
+                                        RunInTerminalResponseBody terminalResponse = JsonUtils.fromJson(
+                                            JsonUtils.toJson(runResponse.body), RunInTerminalResponseBody.class);
+                                        context.setProcessId(terminalResponse.processId);
+                                        context.setShellProcessId(terminalResponse.shellProcessId);
+                                    } catch (JsonSyntaxException e) {
+                                        logger.severe("Failed to resolve runInTerminal response: " + e.toString());
                                     }
-                                }
-                                resultFuture.complete(response);
-                            } catch (TransportTimeoutException e) {
-                                int commandLength = StringUtils.length(launchArguments.cwd) + 1;
-                                for (String cmd : cmds) {
-                                    commandLength += StringUtils.length(cmd) + 1;
-                                }
+                                    VirtualMachine vm = activeConnector.accept(activeArgs);
+                                    vmHandler.connectVirtualMachine(vm);
+                                    context.setDebugSession(new DebugSession(vm));
+                                    logger.info("Launching debuggee in terminal console succeeded.");
+                                    if (context.getShellProcessId() > 0) {
+                                        ProcessHandle debuggeeProcess = LaunchUtils.findJavaProcessInTerminalShell(
+                                                context.getShellProcessId(), cmds[0], 0);
+                                        if (debuggeeProcess != null) {
+                                            context.setProcessId(debuggeeProcess.pid());
+                                        }
+                                    }
+                                    resultFuture.complete(response);
+                                } catch (TransportTimeoutException e) {
+                                    int commandLength = StringUtils.length(launchArguments.cwd) + 1;
+                                    for (String cmd : cmds) {
+                                        commandLength += StringUtils.length(cmd) + 1;
+                                    }
 
-                                final int threshold = SystemUtils.IS_OS_WINDOWS ? 8092 : 32 * 1024;
-                                String errorMessage = String.format(launchInTerminalErrorFormat, e.toString());
-                                if (commandLength >= threshold) {
-                                    errorMessage = "Failed to launch debuggee in terminal. The possible reason is the command line too long. "
-                                            + "More details: " + e.toString();
-                                    logger.severe(errorMessage
-                                            + "\r\n"
-                                            + "The estimated command line length is " + commandLength + ". "
-                                            + "Try to enable shortenCommandLine option in the debug launch configuration.");
-                                }
+                                    final int threshold = SystemUtils.IS_OS_WINDOWS ? 8092 : 32 * 1024;
+                                    String errorMessage = String.format(launchInTerminalErrorFormat, e.toString());
+                                    if (commandLength >= threshold) {
+                                        errorMessage = "Failed to launch debuggee in terminal. The possible reason is the command line too long. "
+                                                + "More details: " + e.toString();
+                                        logger.severe(errorMessage
+                                                + "\r\n"
+                                                + "The estimated command line length is " + commandLength + ". "
+                                                + "Try to enable shortenCommandLine option in the debug launch configuration.");
+                                    }
 
+                                    resultFuture.completeExceptionally(
+                                            new DebugException(
+                                                    errorMessage,
+                                                    ErrorCode.LAUNCH_IN_TERMINAL_FAILURE.getId()
+                                            )
+                                    );
+                                } catch (IOException | IllegalConnectorArgumentsException e) {
+                                    resultFuture.completeExceptionally(
+                                            new DebugException(
+                                                    String.format(launchInTerminalErrorFormat, e.toString()),
+                                                    ErrorCode.LAUNCH_IN_TERMINAL_FAILURE.getId()
+                                            )
+                                    );
+                                }
+                            } else {
                                 resultFuture.completeExceptionally(
                                         new DebugException(
-                                                errorMessage,
-                                                ErrorCode.LAUNCH_IN_TERMINAL_FAILURE.getId()
-                                        )
-                                );
-                            } catch (IOException | IllegalConnectorArgumentsException e) {
-                                resultFuture.completeExceptionally(
-                                        new DebugException(
-                                                String.format(launchInTerminalErrorFormat, e.toString()),
+                                                String.format(launchInTerminalErrorFormat, runResponse.message),
                                                 ErrorCode.LAUNCH_IN_TERMINAL_FAILURE.getId()
                                         )
                                 );
                             }
                         } else {
+                            if (ex instanceof CompletionException && ex.getCause() != null) {
+                                ex = ex.getCause();
+                            }
+                            String errorMessage = String.format(launchInTerminalErrorFormat, ex != null ? ex.toString() : "Null response");
                             resultFuture.completeExceptionally(
                                     new DebugException(
-                                            String.format(launchInTerminalErrorFormat, runResponse.message),
+                                            String.format(launchInTerminalErrorFormat, errorMessage),
                                             ErrorCode.LAUNCH_IN_TERMINAL_FAILURE.getId()
                                     )
                             );
                         }
-                    } else {
-                        if (ex instanceof CompletionException && ex.getCause() != null) {
-                            ex = ex.getCause();
-                        }
-                        String errorMessage = String.format(launchInTerminalErrorFormat, ex != null ? ex.toString() : "Null response");
-                        resultFuture.completeExceptionally(
-                                new DebugException(
-                                        String.format(launchInTerminalErrorFormat, errorMessage),
-                                        ErrorCode.LAUNCH_IN_TERMINAL_FAILURE.getId()
-                                )
-                        );
+                    } finally {
+                        stopListeningQuietly(activeConnector, activeArgs);
                     }
                 });
-        } catch (IOException | IllegalConnectorArgumentsException e) {
+        } catch (IOException | IllegalConnectorArgumentsException | RuntimeException e) {
+            if (listenerStarted) {
+                stopListeningQuietly(listenConnector, args);
+            }
             resultFuture.completeExceptionally(
                     new DebugException(
                             String.format(launchInTerminalErrorFormat, e.toString()),
@@ -245,5 +263,16 @@ public class LaunchWithDebuggingDelegate implements ILaunchDelegate {
         context.setVmStopOnEntry(launchArguments.stopOnEntry);
         context.setMainClass(LaunchRequestHandler.parseMainClassWithoutModuleName(launchArguments.mainClass));
         context.setStepFilters(launchArguments.stepFilters);
+    }
+
+    private static void stopListeningQuietly(ListeningConnector connector, Map<String, Connector.Argument> args) {
+        if (connector == null) {
+            return;
+        }
+        try {
+            connector.stopListening(args);
+        } catch (IOException | IllegalConnectorArgumentsException e) {
+            logger.fine("Failed to close JDI listening socket: " + e.toString());
+        }
     }
 }

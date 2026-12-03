@@ -11,7 +11,14 @@
 
 package com.microsoft.java.debug.plugin.internal;
 
+import java.io.IOException;
+import java.util.Map;
+
 public interface IDebugServer {
+    Map<String, Object> startDebugSession() throws IOException;
+
+    int startLegacyLoopbackSession() throws IOException;
+
     int getPort();
 
     void start();

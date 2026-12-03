@@ -11,6 +11,7 @@
 
 package com.microsoft.java.debug.plugin.internal;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,8 +21,10 @@ import java.nio.file.Paths;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-import org.apache.commons.io.IOUtils;
 import org.eclipse.jdi.internal.VirtualMachineImpl;
 import org.eclipse.jdi.internal.VirtualMachineManagerImpl;
 import org.eclipse.jdi.internal.connect.SocketLaunchingConnectorImpl;
@@ -41,6 +44,10 @@ import com.sun.jdi.connect.VMStartException;
  */
 public class AdvancedLaunchingConnector extends SocketLaunchingConnectorImpl implements LaunchingConnector {
     private static final int ACCEPT_TIMEOUT = 10 * 1000;
+    private static final long PROCESS_TERMINATE_TIMEOUT_MS = 2_000L;
+    private static final long PROCESS_FORCE_TERMINATE_TIMEOUT_MS = 2_000L;
+    private static final long STREAM_DRAIN_TIMEOUT_MS = 2_000L;
+    private static final int MAX_DIAGNOSTIC_BYTES = 64 * 1024;
 
     public AdvancedLaunchingConnector(VirtualMachineManagerImpl virtualMachineManager) {
         super(virtualMachineManager);
@@ -82,8 +89,7 @@ public class AdvancedLaunchingConnector extends SocketLaunchingConnectorImpl imp
             // do nothing.
         }
 
-        SocketListeningConnectorImpl listenConnector = new SocketListeningConnectorImpl(
-                virtualMachineManager());
+        SocketListeningConnectorImpl listenConnector = createListeningConnector();
         Map<String, Connector.Argument> args = listenConnector.defaultArguments();
         ((Connector.IntegerArgument) args.get("timeout")).setValue(ACCEPT_TIMEOUT); //$NON-NLS-1$
         String address = listenConnector.startListening(args);
@@ -91,70 +97,109 @@ public class AdvancedLaunchingConnector extends SocketLaunchingConnectorImpl imp
         String[] cmds = constructLaunchCommand(connectionArgs, address);
 
         /* Launch the Java process */
-        final Process process = Runtime.getRuntime().exec(cmds, envVars, workingDir);
+        final Process process;
+        try {
+            process = Runtime.getRuntime().exec(cmds, envVars, workingDir);
+        } catch (IOException | RuntimeException ex) {
+            stopListeningQuietly(listenConnector, args);
+            throw ex;
+        }
 
         /* A Future that will be completed if we successfully connect to the launched process, or
            will fail with an Exception if we do not.
          */
         final CompletableFuture<VirtualMachineImpl> result = new CompletableFuture<>();
+        final AtomicBoolean outcomeClaimed = new AtomicBoolean(false);
 
         /* Listen for the debug connection from the Java process */
-        CompletableFuture.runAsync(() -> {
+        Thread acceptThread = new Thread(() -> {
             try {
                 VirtualMachineImpl vm = (VirtualMachineImpl) listenConnector.accept(args);
                 vm.setLaunchedProcess(process);
-                result.complete(vm);
-            } catch (IllegalConnectorArgumentsException e) {
-                result.completeExceptionally(e);
+                if (outcomeClaimed.compareAndSet(false, true)) {
+                    result.complete(vm);
+                } else {
+                    try {
+                        vm.dispose();
+                    } catch (RuntimeException ignored) {
+                        // Process exit handler already claimed launch failure.
+                    }
+                }
             } catch (IOException e) {
-                if (result.isDone()) {
-                    /* The result Future has already been completed by the Process onExit hook */
+                stopListeningQuietly(listenConnector, args);
+                if (!outcomeClaimed.compareAndSet(false, true)) {
+                    /* The result Future is already being completed by the Process onExit hook */
                     return;
                 }
+                try {
+                    CompletableFuture<String> stdoutFuture =
+                            drainStreamAsync(process.getInputStream(), "JavaDebug-LaunchStdoutDrain");
+                    CompletableFuture<String> stderrFuture =
+                            drainStreamAsync(process.getErrorStream(), "JavaDebug-LaunchStderrDrain");
 
-                final String stdout = streamToString(process.getInputStream());
-                final String stderr = streamToString(process.getErrorStream());
+                    terminateProcessBounded(process);
 
-                process.destroy();
+                    final String stdout = awaitBoundedOutput(stdoutFuture, process.getInputStream());
+                    final String stderr = awaitBoundedOutput(stderrFuture, process.getErrorStream());
 
-                result.completeExceptionally(new LaunchException(
-                    String.format("VM did not connect within given time: %d ms", ACCEPT_TIMEOUT),
-                    process,
-                    false,
-                    -1,
-                    stdout,
-                    stderr
-                ));
-            } catch (RuntimeException e) {
-                result.completeExceptionally(e);
+                    LaunchException launchEx = new LaunchException(
+                        String.format("VM did not connect within given time: %d ms", ACCEPT_TIMEOUT),
+                        process,
+                        false,
+                        -1,
+                        stdout,
+                        stderr
+                    );
+                    launchEx.initCause(e);
+                    result.completeExceptionally(launchEx);
+                } catch (Throwable t) {
+                    result.completeExceptionally(t);
+                }
+            } catch (IllegalConnectorArgumentsException | RuntimeException e) {
+                stopListeningQuietly(listenConnector, args);
+                if (outcomeClaimed.compareAndSet(false, true)) {
+                    try {
+                        terminateProcessBounded(process);
+                        closeStreamQuietly(process.getInputStream());
+                        closeStreamQuietly(process.getErrorStream());
+                    } finally {
+                        result.completeExceptionally(e);
+                    }
+                }
+            } finally {
+                stopListeningQuietly(listenConnector, args);
             }
-        });
+        }, "JavaDebug-LaunchAccept");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
 
         /* Wait for the Java process to exit; if it exits before the debug connection is made, report it as an error. */
         process.onExit().thenAcceptAsync(theProcess -> {
-            if (result.isDone()) {
-                /* The result Future has already been completed by successfully connecting to the debug connection */
+            if (!outcomeClaimed.compareAndSet(false, true)) {
+                /* The result Future has already been claimed by the accept handler */
                 return;
             }
-
-            final int exitStatus = theProcess.exitValue();
-            final String stdout = streamToString(process.getInputStream());
-            final String stderr = streamToString(process.getErrorStream());
-
-            result.completeExceptionally(new LaunchException(
-                String.format("VM exited with status %d", exitStatus),
-                theProcess,
-                true,
-                exitStatus,
-                stdout,
-                stderr
-            ));
-
-            /* Stop the debug connection attempt */
             try {
-                listenConnector.stopListening(args);
-            } catch (IOException e) {
-                /* Ignore */
+                stopListeningQuietly(listenConnector, args);
+
+                final int exitStatus = theProcess.exitValue();
+                CompletableFuture<String> stdoutFuture =
+                        drainStreamAsync(theProcess.getInputStream(), "JavaDebug-ExitStdoutDrain");
+                CompletableFuture<String> stderrFuture =
+                        drainStreamAsync(theProcess.getErrorStream(), "JavaDebug-ExitStderrDrain");
+                final String stdout = awaitBoundedOutput(stdoutFuture, theProcess.getInputStream());
+                final String stderr = awaitBoundedOutput(stderrFuture, theProcess.getErrorStream());
+
+                result.completeExceptionally(new LaunchException(
+                    String.format("VM exited with status %d", exitStatus),
+                    theProcess,
+                    true,
+                    exitStatus,
+                    stdout,
+                    stderr
+                ));
+            } catch (Throwable t) {
+                result.completeExceptionally(t);
             }
         });
 
@@ -173,15 +218,97 @@ public class AdvancedLaunchingConnector extends SocketLaunchingConnectorImpl imp
                 throw new IllegalStateException("Unexpected exception thrown when launching VM", e.getCause());
             }
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            stopListeningQuietly(listenConnector, args);
+            terminateProcessBounded(process);
+            closeStreamQuietly(process.getInputStream());
+            closeStreamQuietly(process.getErrorStream());
             throw new VMStartException("VM start interrupted", process);
         }
     }
 
-    private String streamToString(final InputStream inputStream) {
+    SocketListeningConnectorImpl createListeningConnector() {
+        return new LoopbackSocketListeningConnector(virtualMachineManager());
+    }
+
+    private static void stopListeningQuietly(
+            SocketListeningConnectorImpl listenConnector, Map<String, Connector.Argument> args) {
         try {
-            return IOUtils.toString(inputStream, StandardCharsets.UTF_8);
-        } catch (IOException ioe) {
+            listenConnector.stopListening(args);
+        } catch (IOException ignored) {
+            // Ignore cleanup failure
+        }
+    }
+
+    private static void terminateProcessBounded(Process process) {
+        if (process == null || !process.isAlive()) {
+            return;
+        }
+        process.destroy();
+        try {
+            if (!process.waitFor(PROCESS_TERMINATE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly();
+                process.waitFor(PROCESS_FORCE_TERMINATE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            }
+        } catch (InterruptedException ie) {
+            process.destroyForcibly();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static CompletableFuture<String> drainStreamAsync(final InputStream inputStream, final String threadName) {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        Thread reader = new Thread(() -> {
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            try {
+                byte[] chunk = new byte[4096];
+                int read;
+                while ((read = inputStream.read(chunk)) != -1) {
+                    int remaining = MAX_DIAGNOSTIC_BYTES - buffer.size();
+                    if (remaining > 0) {
+                        buffer.write(chunk, 0, Math.min(read, remaining));
+                    }
+                }
+                future.complete(buffer.toString(StandardCharsets.UTF_8));
+            } catch (IOException ioe) {
+                future.complete(buffer.size() > 0 ? buffer.toString(StandardCharsets.UTF_8) : null);
+            }
+        }, threadName);
+        reader.setDaemon(true);
+        reader.start();
+        return future;
+    }
+
+    private static String awaitBoundedOutput(CompletableFuture<String> future, InputStream stream) {
+        try {
+            return future.get(STREAM_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException te) {
+            closeStreamQuietly(stream);
+            try {
+                return future.get(200L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (ExecutionException | TimeoutException ignored) {
+                return null;
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            closeStreamQuietly(stream);
             return null;
+        } catch (ExecutionException ee) {
+            return null;
+        }
+    }
+
+    private static void closeStreamQuietly(InputStream stream) {
+        if (stream == null) {
+            return;
+        }
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+            // Ignore stream close failure
         }
     }
 
