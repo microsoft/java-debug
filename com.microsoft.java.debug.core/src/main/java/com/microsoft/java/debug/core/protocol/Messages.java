@@ -11,7 +11,16 @@
 
 package com.microsoft.java.debug.core.protocol;
 
+import java.io.IOException;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.TypeAdapter;
+import com.google.gson.annotations.JsonAdapter;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonWriter;
 
 /**
  * The response types defined by VSCode Debug Protocol.
@@ -29,6 +38,8 @@ public class Messages {
 
     public static class Request extends ProtocolMessage {
         public String command;
+        // "arguments": null is allowed, it is read as a Java null instead of failing the whole request.
+        @JsonAdapter(NullableJsonObjectAdapter.class)
         public JsonObject arguments;
 
         /**
@@ -142,6 +153,19 @@ public class Messages {
             super("event");
             this.event = type;
             this.body = body;
+        }
+    }
+
+    private static class NullableJsonObjectAdapter extends TypeAdapter<JsonObject> {
+        @Override
+        public void write(JsonWriter out, JsonObject value) throws IOException {
+            new Gson().getAdapter(JsonElement.class).write(out, value);
+        }
+
+        @Override
+        public JsonObject read(JsonReader in) throws IOException {
+            // Gson handles a JSON null before it gets here and gives null, so this is always an object.
+            return JsonParser.parseReader(in).getAsJsonObject();
         }
     }
 }

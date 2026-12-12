@@ -57,6 +57,23 @@ public class AbstractProtocolServerTest {
     }
 
     @Test
+    public void dispatchesRequestWhoseArgumentsAreNull() throws Exception {
+        String body = "{\"seq\":1,\"type\":\"request\",\"command\":\"threads\",\"arguments\":null}";
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        List<Request> received = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch latch = new CountDownLatch(1);
+
+        AbstractProtocolServer server = new RecordingProtocolServer(
+                new ByteArrayInputStream(frameDap(body)), out, received, latch, 1024 * 1024);
+        server.run();
+
+        assertTrue("A request with null arguments should still be dispatched.", latch.await(5, TimeUnit.SECONDS));
+        assertEquals(1, received.size());
+        assertEquals("threads", received.get(0).command);
+        assertEquals(null, received.get(0).arguments);
+    }
+
+    @Test
     public void rejectsHttpCrossProtocolHeaderWithInvalidDapHeaderError() {
         String requestJson = "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}";
         byte[] jsonBytes = requestJson.getBytes(StandardCharsets.UTF_8);
