@@ -16,7 +16,7 @@ import java.io.IOException;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.google.gson.JsonSyntaxException;
 import com.google.gson.TypeAdapter;
 import com.google.gson.annotations.JsonAdapter;
 import com.google.gson.stream.JsonReader;
@@ -157,15 +157,22 @@ public class Messages {
     }
 
     private static class NullableJsonObjectAdapter extends TypeAdapter<JsonObject> {
+        private static final TypeAdapter<JsonElement> JSON_ELEMENT = new Gson().getAdapter(JsonElement.class);
+
         @Override
         public void write(JsonWriter out, JsonObject value) throws IOException {
-            new Gson().getAdapter(JsonElement.class).write(out, value);
+            JSON_ELEMENT.write(out, value);
         }
 
         @Override
         public JsonObject read(JsonReader in) throws IOException {
-            // Gson handles a JSON null before it gets here and gives null, so this is always an object.
-            return JsonParser.parseReader(in).getAsJsonObject();
+            // Gson handles a JSON null before it gets here and gives null.
+            JsonElement element = JSON_ELEMENT.read(in);
+            if (!element.isJsonObject()) {
+                throw new JsonSyntaxException("Expected a JSON object for arguments but was "
+                        + element.getClass().getSimpleName());
+            }
+            return element.getAsJsonObject();
         }
     }
 }

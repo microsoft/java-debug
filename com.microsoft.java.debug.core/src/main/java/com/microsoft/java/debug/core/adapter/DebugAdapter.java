@@ -19,6 +19,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import com.google.gson.JsonObject;
 import com.microsoft.java.debug.core.Configuration;
 import com.microsoft.java.debug.core.adapter.handler.AttachRequestHandler;
 import com.microsoft.java.debug.core.adapter.handler.BreakpointLocationsRequestHander;
@@ -105,7 +106,10 @@ public class DebugAdapter implements IDebugAdapter {
             logger.log(Level.SEVERE, errorMessage);
             return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE, errorMessage);
         }
-        Arguments cmdArgs = JsonUtils.fromJson(request.arguments, command.getArgumentType());
+        // Arguments are optional in the protocol. Read a missing or null value as an empty object,
+        // so handlers always get an instance with its default field values.
+        JsonObject arguments = request.arguments != null ? request.arguments : new JsonObject();
+        Arguments cmdArgs = JsonUtils.fromJson(arguments, command.getArgumentType());
         List<IDebugRequestHandler> handlers = this.debugContext.getLaunchMode() == LaunchMode.DEBUG
                 ? requestHandlersForDebug.get(command) : requestHandlersForNoDebug.get(command);
         if (handlers != null && !handlers.isEmpty()) {

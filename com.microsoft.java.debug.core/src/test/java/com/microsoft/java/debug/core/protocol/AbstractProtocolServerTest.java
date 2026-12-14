@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonSyntaxException;
 import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.protocol.Messages.Request;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
@@ -71,6 +72,11 @@ public class AbstractProtocolServerTest {
         assertEquals(1, received.size());
         assertEquals("threads", received.get(0).command);
         assertEquals(null, received.get(0).arguments);
+    }
+
+    @Test(expected = JsonSyntaxException.class)
+    public void rejectsArgumentsThatAreNotAnObject() {
+        JsonUtils.fromJson("{\"seq\":1,\"type\":\"request\",\"command\":\"threads\",\"arguments\":[]}", Request.class);
     }
 
     @Test
