@@ -14,6 +14,7 @@ package com.microsoft.java.debug.core.adapter.handler;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
 import com.microsoft.java.debug.core.Configuration;
@@ -45,6 +46,7 @@ import com.sun.jdi.event.VMStartEvent;
 
 public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
     protected static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
+    private static final long EXIT_CODE_TIMEOUT_MILLIS = 3000;
     private VMHandler vmHandler = new VMHandler();
 
     @Override
@@ -70,6 +72,28 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
         }
     }
 
+    /**
+     * The exit code of the debuggee process, for the exited event.
+     *
+     * <p>The VM death event is sent before the process has finished exiting, so the exit code is not available
+     * yet and the process has to be waited for. It is 0 when the debugger did not start the process (attach, or
+     * a launch in a terminal) or when the process does not exit in time.
+     */
+    static int getExitCode(Process debuggeeProcess, long timeoutMillis) {
+        if (debuggeeProcess == null) {
+            return 0;
+        }
+
+        try {
+            if (debuggeeProcess.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                return debuggeeProcess.exitValue();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return 0;
+    }
+
     private void handleDebugEvent(DebugEvent debugEvent, IDebugSession debugSession, IDebugAdapterContext context) {
         Event event = debugEvent.event;
         boolean isImportantEvent = true;
@@ -83,7 +107,8 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
         } else if (event instanceof VMDeathEvent) {
             vmHandler.disconnectVirtualMachine(event.virtualMachine());
             context.setVmTerminated();
-            context.getProtocolServer().sendEvent(new Events.ExitedEvent(0));
+            context.getProtocolServer().sendEvent(new Events.ExitedEvent(
+                    getExitCode(context.getDebuggeeProcess(), EXIT_CODE_TIMEOUT_MILLIS)));
         } else if (event instanceof VMDisconnectEvent) {
             vmHandler.disconnectVirtualMachine(event.virtualMachine());
             if (context.isAttached()) {
