@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonSyntaxException;
 import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.protocol.Messages.Request;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
@@ -54,6 +55,28 @@ public class AbstractProtocolServerTest {
         JsonObject exprArgs = received.get(0).arguments;
         assertEquals("\u3053\u3093\u306b\u3061\u306f\r\n\r\n\ud83d\ude80", exprArgs.get("expression").getAsString());
         assertEquals("disconnect", received.get(1).command);
+    }
+
+    @Test
+    public void dispatchesRequestWhoseArgumentsAreNull() throws Exception {
+        String body = "{\"seq\":1,\"type\":\"request\",\"command\":\"threads\",\"arguments\":null}";
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        List<Request> received = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch latch = new CountDownLatch(1);
+
+        AbstractProtocolServer server = new RecordingProtocolServer(
+                new ByteArrayInputStream(frameDap(body)), out, received, latch, 1024 * 1024);
+        server.run();
+
+        assertTrue("A request with null arguments should still be dispatched.", latch.await(5, TimeUnit.SECONDS));
+        assertEquals(1, received.size());
+        assertEquals("threads", received.get(0).command);
+        assertEquals(null, received.get(0).arguments);
+    }
+
+    @Test(expected = JsonSyntaxException.class)
+    public void rejectsArgumentsThatAreNotAnObject() {
+        JsonUtils.fromJson("{\"seq\":1,\"type\":\"request\",\"command\":\"threads\",\"arguments\":[]}", Request.class);
     }
 
     @Test
