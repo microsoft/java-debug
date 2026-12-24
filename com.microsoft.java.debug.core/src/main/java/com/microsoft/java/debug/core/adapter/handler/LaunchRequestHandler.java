@@ -37,6 +37,7 @@ import java.util.regex.Pattern;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
 
+import com.microsoft.java.debug.core.BuildInfo;
 import com.microsoft.java.debug.core.Configuration;
 import com.microsoft.java.debug.core.DebugException;
 import com.microsoft.java.debug.core.DebugSettings;
@@ -84,6 +85,7 @@ public class LaunchRequestHandler implements IDebugRequestHandler {
                 AdapterUtils.setErrorResponse(response, ErrorCode.LAUNCH_FAILURE, errorMessage));
         }
         LaunchArguments launchArguments = (LaunchArguments) arguments;
+        context.getProtocolServer().sendEvent(Events.OutputEvent.createConsoleOutput(BuildInfo.getBanner()));
         Map<String, Object> traceInfo = new HashMap<>();
         traceInfo.put("asyncJDWP", context.asyncJDWP());
         traceInfo.put("noDebug", launchArguments.noDebug);
