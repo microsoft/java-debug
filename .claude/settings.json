@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "command": "if tr '\\r\\n' '  ' | grep -qiE 'finish-install\\.ps1.*-r(e|es|est|esta|estar|estart[a-z]*)?([^a-z]|$)'; then echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"This closes and restarts VS Code to finish the debugger install. All VS Code windows, this Claude session, and anything running in VS Code terminals or debug sessions will stop. Save your work first.\"}}'; fi",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

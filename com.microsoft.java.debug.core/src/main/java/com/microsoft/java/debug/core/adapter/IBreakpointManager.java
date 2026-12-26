@@ -46,6 +46,22 @@ public interface IBreakpointManager {
     IBreakpoint[] setBreakpoints(String source, IBreakpoint[] breakpoints, boolean sourceModified);
 
     /**
+     * Add breakpoints to those associated with the source file. If there is already one in the same place, it stays as it is.
+     *
+     * @param source
+     *              source path of breakpoints
+     * @param breakpoints
+     *              the breakpoints to add
+     * @return the registered breakpoint for each of the given ones, which is another object if there was one in the same place
+     */
+    IBreakpoint[] addBreakpoints(String source, IBreakpoint[] breakpoints);
+
+    /**
+     * Remove one breakpoint, and leave the others of its source file alone.
+     */
+    void removeBreakpoint(IBreakpoint breakpoint);
+
+    /**
      * Update the watchpoint list. If the requested watchpoint already registered in the breakpoint manager,
      * reuse the cached one. Otherwise register the requested watchpoint as a new watchpoint.
      * Besides, delete those not existed any more.

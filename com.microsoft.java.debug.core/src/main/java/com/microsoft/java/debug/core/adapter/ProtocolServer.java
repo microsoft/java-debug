@@ -102,9 +102,16 @@ public class ProtocolServer extends AbstractProtocolServer {
         if (event instanceof StoppedEvent) {
             sendEventLater(event);
         } else {
-            super.sendEvent(event);
+            deliverEvent(event);
         }
 
+    }
+
+    /**
+     * Writes an event to the DA. Every event passes here at the moment it is really sent, after any queueing.
+     */
+    protected void deliverEvent(DebugEvent event) {
+        super.sendEvent(event);
     }
 
     /**
@@ -116,8 +123,30 @@ public class ProtocolServer extends AbstractProtocolServer {
             if (this.isDispatchingRequest) {
                 this.eventQueue.offer(event);
             } else {
-                super.sendEvent(event);
+                deliverEvent(event);
             }
+        }
+    }
+
+    /**
+     * Holds back StoppedEvents until {@link #endDispatch()}.
+     */
+    protected final void beginDispatch() {
+        synchronized (lock) {
+            this.isDispatchingRequest = true;
+        }
+    }
+
+    /**
+     * Sends the StoppedEvents that were held back since {@link #beginDispatch()}.
+     */
+    protected final void endDispatch() {
+        synchronized (lock) {
+            this.isDispatchingRequest = false;
+        }
+
+        while (this.eventQueue.peek() != null) {
+            deliverEvent(this.eventQueue.poll());
         }
     }
 
@@ -125,9 +154,7 @@ public class ProtocolServer extends AbstractProtocolServer {
     protected void dispatchRequest(Messages.Request request) {
         usageDataSession.recordRequest(request);
         try {
-            synchronized (lock) {
-                this.isDispatchingRequest = true;
-            }
+            beginDispatch();
 
             debugAdapter.dispatchRequest(request).thenCompose((response) -> {
                 CompletableFuture<Void> future = new CompletableFuture<>();
@@ -166,13 +193,7 @@ public class ProtocolServer extends AbstractProtocolServer {
                 return null;
             }).join();
         } finally {
-            synchronized (lock) {
-                this.isDispatchingRequest = false;
-            }
-
-            while (this.eventQueue.peek() != null) {
-                super.sendEvent(this.eventQueue.poll());
-            }
+            endDispatch();
         }
     }
 }

@@ -11,6 +11,8 @@
 
 package com.microsoft.java.debug.core;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.logging.Logger;
 
 import com.sun.jdi.VMDisconnectedException;
@@ -41,6 +43,7 @@ public class EventHub implements IEventHub {
 
     private Thread workingThread = null;
     private boolean isClosed = false;
+    private volatile boolean isHandlingEvent = false;
 
     /**
      * Starts retrieving events from the event queue of the specified virtual machine.
@@ -64,8 +67,10 @@ public class EventHub implements IEventHub {
                     }
 
                     EventSet set = queue.remove();
+                    isHandlingEvent = true;
 
                     boolean shouldResume = true;
+                    List<Runnable> afterEventSet = new ArrayList<>();
                     for (Event event : set) {
                         try {
                             logger.fine("\nJDI Event: " + event + "\n");
@@ -77,7 +82,11 @@ public class EventHub implements IEventHub {
                         dbgEvent.eventSet = set;
                         subject.onNext(dbgEvent);
                         shouldResume &= dbgEvent.shouldResume;
+                        if (dbgEvent.afterEventSet != null) {
+                            afterEventSet.add(dbgEvent.afterEventSet);
+                        }
                     }
+                    afterEventSet.forEach(Runnable::run);
 
                     if (shouldResume) {
                         set.resume();
@@ -90,11 +99,18 @@ public class EventHub implements IEventHub {
                     isClosed = true;
                     subject.onError(e);
                     return;
+                } finally {
+                    isHandlingEvent = false;
                 }
             }
         }, "Event Hub");
 
         workingThread.start();
+    }
+
+    @Override
+    public boolean isHandlingEvent() {
+        return isHandlingEvent;
     }
 
     @Override
