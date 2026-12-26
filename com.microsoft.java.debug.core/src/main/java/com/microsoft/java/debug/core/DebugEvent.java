@@ -18,4 +18,9 @@ public class DebugEvent {
     public Event event = null;
     public EventSet eventSet = null;
     public boolean shouldResume = true;
+    /**
+     * Is called after everybody has seen all events of the set, but before the set is resumed. It is for whoever has to know what the other events
+     * led to. Null if nobody has.
+     */
+    public Runnable afterEventSet = null;
 }

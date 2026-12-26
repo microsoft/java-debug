@@ -60,6 +60,8 @@ public abstract class AbstractProtocolServer implements IProtocolServer {
 
     private PublishSubject<Messages.Response> responseSubject = PublishSubject.<Messages.Response>create();
     private PublishSubject<Messages.Request> requestSubject = PublishSubject.<Messages.Request>create();
+    private final Object requestLock = new Object();
+    private boolean acceptsRequests = true;
 
     /**
      * Constructs a protocol server instance based on the given input stream and
@@ -84,7 +86,8 @@ public abstract class AbstractProtocolServer implements IProtocolServer {
         requestSubject.observeOn(Schedulers.newThread()).subscribe(request -> {
             try {
                 this.dispatchRequest(request);
-            } catch (Exception e) {
+            } catch (Exception | Error e) {
+                // Anything that gets past here ends the queue, and then no request is answered any more.
                 logger.log(Level.SEVERE, String.format("Dispatch debug protocol error: %s", e.toString()), e);
             }
         });
@@ -111,7 +114,7 @@ public abstract class AbstractProtocolServer implements IProtocolServer {
             }
         }
 
-        requestSubject.onComplete();
+        completeRequests();
     }
 
     /**
@@ -120,6 +123,36 @@ public abstract class AbstractProtocolServer implements IProtocolServer {
      */
     public void stop() {
         this.terminateSession = true;
+    }
+
+    /**
+     * Queues a request behind the ones received earlier. Requests are dispatched one at a time, in this order.
+     *
+     * <p>It may be called from any thread, so that a request which did not come from the input stream can take its
+     * turn as well.</p>
+     *
+     * @param request
+     *            the request.
+     * @return false if no more requests are accepted, because the session is over.
+     */
+    protected boolean enqueueRequest(Messages.Request request) {
+        synchronized (this.requestLock) {
+            if (!this.acceptsRequests) {
+                return false;
+            }
+            requestSubject.onNext(request);
+            return true;
+        }
+    }
+
+    /**
+     * Stops accepting requests. The ones that are already queued are still dispatched.
+     */
+    protected void completeRequests() {
+        synchronized (this.requestLock) {
+            this.acceptsRequests = false;
+            requestSubject.onComplete();
+        }
     }
 
     /**
@@ -233,7 +266,7 @@ public abstract class AbstractProtocolServer implements IProtocolServer {
                     if (message.type.equals("request")) {
                         Messages.Request request = JsonUtils.fromJson(messageData, Messages.Request.class);
                         if (this.isValidDAPRequest) {
-                            requestSubject.onNext(request);
+                            enqueueRequest(request);
                         } else {
                             Messages.Response response = new Messages.Response(request.seq, request.command);
                             sendResponse(AdapterUtils.setErrorResponse(response,

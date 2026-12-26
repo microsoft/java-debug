@@ -74,6 +74,13 @@ public class DebugAdapter implements IDebugAdapter {
         initialize();
     }
 
+    /**
+     * Gets the state of the debug session that this adapter serves.
+     */
+    public IDebugAdapterContext getDebugContext() {
+        return debugContext;
+    }
+
     @Override
     public CompletableFuture<Messages.Response> dispatchRequest(Messages.Request request) {
         Messages.Response response = new Messages.Response();

@@ -13,7 +13,6 @@ package com.microsoft.java.debug.core.adapter;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -33,8 +32,10 @@ public class ThreadCache {
         }
     });
     private Map<Long, ThreadReference> eventThreads = new ConcurrentHashMap<>();
-    private Map<Long, Set<String>> decompiledClassesByThread = new HashMap<>();
-    private Map<Long, String> threadStoppedReasons = new HashMap<>();
+    private Map<Long, Set<String>> decompiledClassesByThread = new ConcurrentHashMap<>();
+    private Map<Long, String> threadStoppedReasons = new ConcurrentHashMap<>();
+    // The threads that went on since the client was told that all threads are stopped. Null if it was not told that.
+    private volatile Set<Long> continuedThreads;
 
     public synchronized void resetThreads(List<ThreadReference> threads) {
         allThreads.clear();
@@ -87,6 +88,16 @@ public class ThreadCache {
         eventThreads.put(thread.uniqueID(), thread);
         if (reason != null) {
             threadStoppedReasons.put(thread.uniqueID(), reason);
+        }
+    }
+
+    /**
+     * Adds a thread that stopped, before the client is told about it.
+     */
+    public void addEventThread(ThreadReference thread, String reason, boolean allThreadsStopped) {
+        addEventThread(thread, reason);
+        if (allThreadsStopped) {
+            setAllThreadsStopped();
         }
     }
 
@@ -143,19 +154,43 @@ public class ThreadCache {
 
     public void setThreadStoppedReason(long threadId, String reason) {
         if (reason == null) {
-            threadStoppedReasons.remove(threadId);
+            removeThreadStoppedReason(threadId);
             return;
         }
 
         threadStoppedReasons.put(threadId, reason);
     }
 
-    public void clearThreadStoppedState(long threadId) {
+    private void removeThreadStoppedReason(long threadId) {
         threadStoppedReasons.remove(threadId);
+        Set<Long> continued = continuedThreads;
+        if (continued != null) {
+            continued.add(threadId);
+        }
+    }
+
+    /**
+     * Remembers that the client is told that all threads are stopped. Only one of them has a reason then.
+     */
+    public void setAllThreadsStopped() {
+        continuedThreads = ConcurrentHashMap.newKeySet();
+    }
+
+    /**
+     * Checks if the client was told that a thread is stopped, and has not continued it since.
+     */
+    public boolean isReportedAsStopped(long threadId) {
+        Set<Long> continued = continuedThreads;
+        return threadStoppedReasons.containsKey(threadId) || (continued != null && !continued.contains(threadId));
+    }
+
+    public void clearThreadStoppedState(long threadId) {
+        removeThreadStoppedReason(threadId);
         decompiledClassesByThread.remove(threadId);
     }
 
     public void clearAllThreadStoppedState() {
+        continuedThreads = null;
         threadStoppedReasons.clear();
         decompiledClassesByThread.clear();
     }

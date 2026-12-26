@@ -440,6 +440,7 @@ public class Breakpoint implements IBreakpoint {
                     request.addCountFilter(hitCount);
                 }
                 request.putProperty(IBreakpoint.REQUEST_TYPE, computeRequestType());
+                request.putProperty(IBreakpoint.REQUEST_BREAKPOINT, this);
                 newRequests.add(request);
             });
 

@@ -104,50 +104,7 @@ public class Compile {
         }
 
         try {
-            IResource currentResource = mainProject;
-            if (isUnmanagedFolder(mainProject) && StringUtils.isNotBlank(params.getMainClass())) {
-                IType mainType = ProjectUtils.getJavaProject(mainProject).findType(params.getMainClass());
-                if (mainType != null && mainType.getResource() != null) {
-                    currentResource = mainType.getResource();
-                }
-            }
-
-            List<IMarker> problemMarkers = new ArrayList<>();
-            if (currentResource != null) {
-                List<IMarker> markers = ResourceUtils.getErrorMarkers(currentResource);
-                if (markers != null) {
-                    problemMarkers.addAll(markers);
-                }
-
-                // Check if the referenced projects contain compilation errors.
-                if (currentResource instanceof IProject && ProjectUtils.isJavaProject((IProject) currentResource)) {
-                    IJavaProject currentJavaProject = ProjectUtils.getJavaProject((IProject) currentResource);
-                    IJavaProject[] javaProjects = ProjectUtils.getJavaProjects();
-                    for (IJavaProject otherJavaProject : javaProjects) {
-                        IProject other = otherJavaProject.getProject();
-                        if (!other.equals(getDefaultProject()) && !other.equals((IProject) currentResource)
-                            && currentJavaProject.isOnClasspath(otherJavaProject)) {
-                            markers = ResourceUtils.getErrorMarkers(other);
-                            if (markers != null) {
-                                problemMarkers.addAll(markers);
-                            }
-                        }
-                    }
-                }
-            } else {
-                IJavaProject[] javaProjects = ProjectUtils.getJavaProjects();
-                for (IJavaProject javaProject : javaProjects) {
-                    IProject project = javaProject.getProject();
-                    if (!project.equals(getDefaultProject())) {
-                        List<IMarker> markers = ResourceUtils.getErrorMarkers(project);
-                        if (markers != null) {
-                            problemMarkers.addAll(markers);
-                        }
-                    }
-                }
-            }
-
-            if (!problemMarkers.isEmpty()) {
+            if (!findErrors(mainProject, params.getMainClass()).isEmpty()) {
                 return BuildWorkspaceStatus.WITH_ERROR;
             }
         } catch (CoreException e) {
@@ -155,6 +112,56 @@ public class Compile {
         }
 
         return BuildWorkspaceStatus.SUCCEED;
+    }
+
+    /**
+     * Finds the compile errors that matter for a program: those of the main project and of the projects it needs.
+     */
+    static List<IMarker> findErrors(IProject mainProject, String mainClass) throws CoreException {
+        IResource currentResource = mainProject;
+        if (isUnmanagedFolder(mainProject) && StringUtils.isNotBlank(mainClass)) {
+            IType mainType = ProjectUtils.getJavaProject(mainProject).findType(mainClass);
+            if (mainType != null && mainType.getResource() != null) {
+                currentResource = mainType.getResource();
+            }
+        }
+
+        List<IMarker> problemMarkers = new ArrayList<>();
+        if (currentResource != null) {
+            List<IMarker> markers = ResourceUtils.getErrorMarkers(currentResource);
+            if (markers != null) {
+                problemMarkers.addAll(markers);
+            }
+
+            // Check if the referenced projects contain compilation errors.
+            if (currentResource instanceof IProject && ProjectUtils.isJavaProject((IProject) currentResource)) {
+                IJavaProject currentJavaProject = ProjectUtils.getJavaProject((IProject) currentResource);
+                IJavaProject[] javaProjects = ProjectUtils.getJavaProjects();
+                for (IJavaProject otherJavaProject : javaProjects) {
+                    IProject other = otherJavaProject.getProject();
+                    if (!other.equals(getDefaultProject()) && !other.equals((IProject) currentResource)
+                        && currentJavaProject.isOnClasspath(otherJavaProject)) {
+                        markers = ResourceUtils.getErrorMarkers(other);
+                        if (markers != null) {
+                            problemMarkers.addAll(markers);
+                        }
+                    }
+                }
+            }
+        } else {
+            IJavaProject[] javaProjects = ProjectUtils.getJavaProjects();
+            for (IJavaProject javaProject : javaProjects) {
+                IProject project = javaProject.getProject();
+                if (!project.equals(getDefaultProject())) {
+                    List<IMarker> markers = ResourceUtils.getErrorMarkers(project);
+                    if (markers != null) {
+                        problemMarkers.addAll(markers);
+                    }
+                }
+            }
+        }
+
+        return problemMarkers;
     }
 
     private static boolean isUnmanagedFolder(IProject project) {

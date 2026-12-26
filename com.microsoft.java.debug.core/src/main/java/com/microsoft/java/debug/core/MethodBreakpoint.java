@@ -268,6 +268,8 @@ public class MethodBreakpoint implements IMethodBreakpoint, IEvaluatableBreakpoi
             if (hitCount > 0) {
                 request.addCountFilter(hitCount);
             }
+            request.putProperty(IBreakpoint.REQUEST_TYPE, IBreakpoint.REQUEST_TYPE_METHOD);
+            request.putProperty(IBreakpoint.REQUEST_BREAKPOINT, this);
             request.enable();
             return request;
         });

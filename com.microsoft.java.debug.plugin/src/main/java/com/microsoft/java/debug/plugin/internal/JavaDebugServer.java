@@ -462,10 +462,10 @@ public class JavaDebugServer implements IDebugServer {
     private void runProtocolSession(Socket connection) {
         ActiveSession activeSession = null;
         try {
-            ProtocolServer protocolServer = new ProtocolServer(
-                    connection.getInputStream(),
-                    connection.getOutputStream(),
-                    providerContextFactory.get());
+            McpEndpoint mcpEndpoint = McpEndpoint.getCurrent();
+            ProtocolServer protocolServer = mcpEndpoint == null
+                    ? new ProtocolServer(connection.getInputStream(), connection.getOutputStream(), providerContextFactory.get())
+                    : mcpEndpoint.createProtocolServer(connection, providerContextFactory.get());
             activeSession = new ActiveSession(connection, protocolServer);
             activeSessions.add(activeSession);
             if (stopped.get()) {
@@ -560,13 +560,13 @@ public class JavaDebugServer implements IDebugServer {
         void setSoTimeout(int timeoutMs) throws IOException;
     }
 
-    private static String generateAuthToken() {
+    static String generateAuthToken() {
         byte[] randomBytes = new byte[AUTH_TOKEN_BYTES];
         SECURE_RANDOM.nextBytes(randomBytes);
         return HexFormat.of().formatHex(randomBytes);
     }
 
-    private static InetAddress resolveLoopbackAddress() throws IOException {
+    static InetAddress resolveLoopbackAddress() throws IOException {
         try {
             return InetAddress.getByName("127.0.0.1");
         } catch (IOException ex) {
@@ -574,7 +574,7 @@ public class JavaDebugServer implements IDebugServer {
         }
     }
 
-    private static void closeQuietly(Closeable closeable) {
+    static void closeQuietly(Closeable closeable) {
         if (closeable != null) {
             try {
                 closeable.close();

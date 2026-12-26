@@ -19,25 +19,30 @@ import java.util.Properties;
  * Identifies which build of the debugger is running.
  */
 public final class BuildInfo {
-    private static final String BUILD_TIME = readBuildTime();
+    private static final Properties PROPERTIES = readProperties();
 
     private BuildInfo() {
     }
 
+    /**
+     * The line that every debug session prints first in the debug console. It shows which build is installed, and whether AI agents can join.
+     */
     public static String getBanner() {
-        return String.format("[Custom Java Debugger] build %s%n", BUILD_TIME);
+        return String.format("[Custom Java Debugger] version %s, build %s, MCP server support %s%n",
+            PROPERTIES.getProperty("version", "unknown"),
+            PROPERTIES.getProperty("buildTime", "unknown"),
+            Boolean.getBoolean("java.debug.mcp.enabled") ? "ON" : "OFF");
     }
 
-    private static String readBuildTime() {
+    private static Properties readProperties() {
+        Properties properties = new Properties();
         try (InputStream in = BuildInfo.class.getResourceAsStream("/java-debug-build.properties")) {
             if (in != null) {
-                Properties properties = new Properties();
                 properties.load(in);
-                return properties.getProperty("buildTime", "unknown");
             }
         } catch (IOException e) {
             // Fall through, the banner must never break a debug session.
         }
-        return "unknown";
+        return properties;
     }
 }

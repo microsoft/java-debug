@@ -14,11 +14,13 @@ package com.microsoft.java.debug.core.adapter;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.microsoft.java.debug.core.JdiMethodResult;
 
 public class StepResultManager implements IStepResultManager {
     private Map<Long, JdiMethodResult> methodResults = Collections.synchronizedMap(new HashMap<>());
+    private Map<Long, Runnable> pendingSteps = new ConcurrentHashMap<>();
 
     @Override
     public JdiMethodResult setMethodResult(long threadId, JdiMethodResult methodResult) {
@@ -38,5 +40,28 @@ public class StepResultManager implements IStepResultManager {
     @Override
     public void removeAllMethodResults() {
         this.methodResults.clear();
+    }
+
+    @Override
+    public void addPendingStep(long threadId, Runnable cancellation) {
+        this.pendingSteps.put(threadId, cancellation);
+    }
+
+    @Override
+    public boolean hasPendingStep(long threadId) {
+        return this.pendingSteps.containsKey(threadId);
+    }
+
+    @Override
+    public void removePendingStep(long threadId) {
+        this.pendingSteps.remove(threadId);
+    }
+
+    @Override
+    public void cancelPendingStep(long threadId) {
+        Runnable cancellation = this.pendingSteps.remove(threadId);
+        if (cancellation != null) {
+            cancellation.run();
+        }
     }
 }
