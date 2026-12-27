@@ -88,6 +88,8 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
             if (debuggeeProcess.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)) {
                 return debuggeeProcess.exitValue();
             }
+            logger.warning(String.format("The debuggee process did not exit within %d ms, reporting exit code 0.",
+                    timeoutMillis));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
