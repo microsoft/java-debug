@@ -107,6 +107,7 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
             Events.ThreadEvent threadDeathEvent = new Events.ThreadEvent("exited", deathThread.uniqueID());
             context.getProtocolServer().sendEvent(threadDeathEvent);
             context.getThreadCache().addDeathThread(deathThread.uniqueID());
+            context.getStepResultManager().cancelPendingStep(deathThread.uniqueID());
         } else if (event instanceof BreakpointEvent) {
             // ignore since SetBreakpointsRequestHandler has already handled
         } else if (event instanceof ExceptionEvent) {
@@ -118,10 +119,11 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
 
             JdiExceptionReference jdiException = new JdiExceptionReference(((ExceptionEvent) event).exception(),
                     ((ExceptionEvent) event).catchLocation() == null);
+            context.getStepResultManager().cancelPendingStep(thread.uniqueID());
             context.getExceptionManager().setException(thread.uniqueID(), jdiException);
-            context.getThreadCache().addEventThread(thread, "exception");
             boolean allThreadsStopped = event.request() != null
                     && event.request().suspendPolicy() == EventRequest.SUSPEND_ALL;
+            context.getThreadCache().addEventThread(thread, "exception", allThreadsStopped);
             context.getProtocolServer().sendEvent(new Events.StoppedEvent("exception", thread.uniqueID(), allThreadsStopped));
             debugEvent.shouldResume = false;
         } else {

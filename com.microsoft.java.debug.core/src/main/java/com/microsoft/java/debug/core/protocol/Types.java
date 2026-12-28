@@ -13,6 +13,7 @@ package com.microsoft.java.debug.core.protocol;
 
 import java.nio.file.Paths;
 
+import com.google.gson.JsonElement;
 import com.google.gson.annotations.SerializedName;
 
 /**
@@ -133,6 +134,10 @@ public class Types {
         public String name;
         public String path;
         public int sourceReference;
+        /**
+         * Data of the debug adapter. The client sends the last one it got for a source whenever it mentions that source.
+         */
+        public JsonElement adapterData;
 
         public Source() {
         }
@@ -173,6 +178,10 @@ public class Types {
          * An optional message about the state of the breakpoint. This is shown to the user and can be used to explain why a breakpoint could not be verified.
          */
         public String message;
+        /**
+         * The source where the breakpoint is located. Only a breakpoint that the client doesn't know yet needs it.
+         */
+        public Source source;
 
         public Breakpoint(boolean verified) {
             this.verified = verified;

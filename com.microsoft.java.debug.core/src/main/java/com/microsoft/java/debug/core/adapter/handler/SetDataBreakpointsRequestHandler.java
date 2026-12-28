@@ -152,17 +152,17 @@ public class SetDataBreakpointsRequestHandler implements IDebugRequestHandler {
                             if (resume) {
                                 debugEvent.eventSet.resume();
                             } else {
-                                context.getThreadCache().addEventThread(bpThread, "data breakpoint");
                                 boolean allThreadsStopped = event.request() != null
                                         && event.request().suspendPolicy() == EventRequest.SUSPEND_ALL;
+                                context.getThreadCache().addEventThread(bpThread, "data breakpoint", allThreadsStopped);
                                 context.getProtocolServer().sendEvent(new Events.StoppedEvent("data breakpoint", bpThread.uniqueID(), allThreadsStopped));
                             }
                         });
                     });
                 } else {
-                    context.getThreadCache().addEventThread(bpThread, "data breakpoint");
                     boolean allThreadsStopped = event.request() != null
                             && event.request().suspendPolicy() == EventRequest.SUSPEND_ALL;
+                    context.getThreadCache().addEventThread(bpThread, "data breakpoint", allThreadsStopped);
                     context.getProtocolServer().sendEvent(new Events.StoppedEvent("data breakpoint", bpThread.uniqueID(), allThreadsStopped));
                 }
                 debugEvent.shouldResume = false;

@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -54,7 +55,9 @@ import org.eclipse.jdt.internal.debug.eval.ast.engine.ASTEvaluationEngine;
 import org.eclipse.jdt.internal.launching.JavaSourceLookupDirector;
 
 import com.microsoft.java.debug.core.Configuration;
+import com.microsoft.java.debug.core.DebugSettings;
 import com.microsoft.java.debug.core.IEvaluatableBreakpoint;
+import com.microsoft.java.debug.core.IEventHub;
 import com.microsoft.java.debug.core.adapter.AdapterUtils;
 import com.microsoft.java.debug.core.adapter.Constants;
 import com.microsoft.java.debug.core.adapter.ErrorCode;
@@ -73,8 +76,11 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
     private static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
     private IJavaProject project;
     private ILaunch launch;
-    private JDIDebugTarget debugTarget;
+    private volatile JDIDebugTarget debugTarget;
     private Map<ThreadReference, JDIThread> threadMap = new HashMap<>();
+    private final Set<JDIThread> invokingThreads = new HashSet<>();
+    /** How many breakpoints are being evaluated. Until that is done, nobody knows whether their threads stop. */
+    private final AtomicInteger undecidedBreakpoints = new AtomicInteger();
     private HashMap<String, Object> options = new HashMap<>();
     private IDebugAdapterContext context;
 
@@ -104,11 +110,20 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
             throw new IllegalArgumentException("The breakpoint doesn't contain the evaluatable expression.");
         }
 
-        if (StringUtils.isNotBlank(breakpoint.getLogMessage())) {
-            return evaluate(logMessageToExpression(breakpoint.getLogMessage()), thread, 0, breakpoint);
-        } else {
-            return evaluate(breakpoint.getCondition(), thread, 0, breakpoint);
+        CompletableFuture<Value> evaluation = null;
+        undecidedBreakpoints.incrementAndGet();
+        try {
+            if (StringUtils.isNotBlank(breakpoint.getLogMessage())) {
+                evaluation = evaluate(logMessageToExpression(breakpoint.getLogMessage()), thread, 0, breakpoint);
+            } else {
+                evaluation = evaluate(breakpoint.getCondition(), thread, 0, breakpoint);
+            }
+        } finally {
+            if (evaluation == null) {
+                undecidedBreakpoints.decrementAndGet();
+            }
         }
+        return evaluation.whenComplete((value, ex) -> undecidedBreakpoints.decrementAndGet());
     }
 
     @Override
@@ -125,6 +140,7 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
             JDIObjectValue jdiObject = new JDIObjectValue(debugTarget, thisContext);
             ASTEvaluationEngine engine = new ASTEvaluationEngine(project, debugTarget);
             ICompiledExpression compiledExpression = engine.getCompiledExpression(expression, jdiObject);
+            removeExtraSuspensions(jdiThread);
             internalEvaluate(engine, compiledExpression, jdiObject, jdiThread, completableFuture);
             return completableFuture;
         } catch (Exception ex) {
@@ -179,6 +195,10 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
                         ErrorCode.EVALUATION_COMPILE_ERROR));
                 return completableFuture;
             }
+            if (breakpoint == null) {
+                // Not for the condition or the message of a breakpoint. There a second suspension is a pause by somebody else that must survive.
+                removeExtraSuspensions(jdiThread);
+            }
             internalEvaluate(engine, compiledExpression, stackframe, completableFuture);
             return completableFuture;
         } catch (Exception ex) {
@@ -204,6 +224,7 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
                     arguments.add(new JDIValue(debugTarget, arg));
                 }
             }
+            removeExtraSuspensions(jdiThread);
             IJavaValue javaValue = jdiObject.sendMessage(methodName, methodSignature, arguments.toArray(new IJavaValue[0]), jdiThread, invokeSuper);
             // we need to read fValue from the result Value instance implements by JDT
             Value value = (Value) FieldUtils.readField(javaValue, "fValue", true);
@@ -278,6 +299,7 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
             throw new IllegalStateException("Cannot evaluate, please specify projectName in launch.json.");
         }
 
+        List<IJavaProject> formerCandidates = projectCandidates;
         try {
             // narrow down candidate projects by current class
             filterProjectCandidatesByClass(typeName);
@@ -291,6 +313,9 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
         }
 
         if (projectCandidates.size() == 0) {
+            // No project knows the class, for example because it belongs to an application server. The next one may tell more.
+            projectCandidates = formerCandidates;
+            visitedClassNames.remove(typeName);
             logger.severe("No project is available for evaluation.");
             throw new IllegalStateException("Cannot evaluate, please specify projectName in launch.json.");
         } else {
@@ -315,6 +340,17 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
         synchronized (threadMap) {
             return threadMap.computeIfAbsent(thread, threadKey -> new JDIThread(debugTarget, thread) {
                 @Override
+                protected void setInvokingMethod(boolean invoking) {
+                    super.setInvokingMethod(invoking);
+                    updateRequestTimeout(this, invoking);
+                }
+
+                @Override
+                public void setRequestTimeout(int timeout) {
+                    // It is the timeout of the whole virtual machine, see updateRequestTimeout.
+                }
+
+                @Override
                 protected synchronized void invokeComplete(int restoreTimeout) {
                     super.invokeComplete(restoreTimeout);
                     context.getStackFrameManager().reloadStackFrames(thread, false);
@@ -322,6 +358,48 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
             });
         }
 
+    }
+
+    /**
+     * Turns the request timeout of the virtual machine off while code runs in any thread. JDT would restore the value that it found before an
+     * invocation. If invocations in two threads overlap, that is the value of the other one, and the timeout would stay off until the session ends.
+     */
+    private void updateRequestTimeout(JDIThread thread, boolean invoking) {
+        synchronized (invokingThreads) {
+            if (invoking) {
+                invokingThreads.add(thread);
+            } else {
+                invokingThreads.remove(thread);
+            }
+            debugTarget.setRequestTimeout(invokingThreads.isEmpty() ? DebugSettings.getCurrent().jdwpRequestTimeout : Integer.MAX_VALUE);
+        }
+    }
+
+    /**
+     * Prepares a stopped thread for running code. An invocation resumes its thread only once, so the code would never run in a thread that is
+     * suspended twice, for example by a breakpoint and by a pause of the whole program.
+     */
+    private void removeExtraSuspensions(JDIThread jdiThread) throws InterruptedException {
+        ThreadReference thread = jdiThread.getUnderlyingThread();
+        IEventHub eventHub = context.getDebugSession().getEventHub();
+        // Some events suspend all threads until they are handled, for example when a class with a breakpoint has been loaded. If that suspension
+        // was removed here, the thread would leave its breakpoint when the event is done.
+        for (int rounds = 0, quietRounds = 0; quietRounds < 20; rounds++) {
+            if (thread.suspendCount() <= 1) {
+                return;
+            }
+            Thread.sleep(10);
+            // It may take for ever until a breakpoint is evaluated, for example because the user has paused the program in the meantime.
+            boolean isUndecided = rounds < 500 && undecidedBreakpoints.get() > 0 && context.getDebugSession().shouldSuspendAllThreads();
+            if (!isUndecided && !eventHub.isHandlingEvent()) {
+                quietRounds++;
+            }
+        }
+        synchronized (jdiThread) {
+            while (thread.suspendCount() > 1) {
+                thread.resume();
+            }
+        }
     }
 
     private void internalEvaluate(ASTEvaluationEngine engine, ICompiledExpression compiledExpression,
@@ -406,12 +484,14 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
                                 e.toString()));
                     }
                     threadMap.remove(thread);
+                    // An invocation that ended with an Error is still in the set.
+                    updateRequestTimeout(jdiThread, false);
                 }
             }
         }
     }
 
-    private void ensureDebugTarget(VirtualMachine vm, String typeName) {
+    private synchronized void ensureDebugTarget(VirtualMachine vm, String typeName) {
         if (debugTarget == null) {
             if (project == null) {
                 String projectName = (String) options.get(Constants.PROJECT_NAME);

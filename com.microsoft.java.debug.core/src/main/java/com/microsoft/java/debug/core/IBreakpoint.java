@@ -23,6 +23,11 @@ public interface IBreakpoint extends IDebugResource {
 
     int REQUEST_TYPE_LAMBDA = 2;
 
+    /**
+     * The property of a breakpoint request that holds the breakpoint it belongs to.
+     */
+    String REQUEST_BREAKPOINT = "request_breakpoint";
+
     JavaBreakpointLocation sourceLocation();
 
     String className();

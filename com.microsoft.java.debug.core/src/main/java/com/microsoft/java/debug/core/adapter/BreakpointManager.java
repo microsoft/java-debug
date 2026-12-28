@@ -37,7 +37,11 @@ public class BreakpointManager implements IBreakpointManager {
     private Map<String, HashMap<String, IBreakpoint>> sourceToBreakpoints;
     private Map<String, IWatchpoint> watchpoints;
     private Map<String, IMethodBreakpoint> methodBreakpoints;
-    private AtomicInteger nextBreakpointId = new AtomicInteger(1);
+    /**
+     * The ids are unique in this process. When a client restarts the program, it may keep its session and still know the ids
+     * of the previous run.
+     */
+    private static final AtomicInteger nextBreakpointId = new AtomicInteger(1);
 
     /**
      * Constructor.
@@ -106,12 +110,42 @@ public class BreakpointManager implements IBreakpointManager {
         return result.toArray(new IBreakpoint[0]);
     }
 
+    @Override
+    public IBreakpoint[] addBreakpoints(String source, IBreakpoint[] breakpoints) {
+        IBreakpoint[] result = new IBreakpoint[breakpoints.length];
+        for (int i = 0; i < breakpoints.length; i++) {
+            Map<String, IBreakpoint> breakpointMap = this.sourceToBreakpoints.get(source);
+            IBreakpoint existed = breakpointMap == null ? null : breakpointMap.get(String.valueOf(breakpoints[i].hashCode()));
+            if (existed == null) {
+                addBreakpointsInternally(source, new IBreakpoint[]{breakpoints[i]});
+            }
+            result[i] = existed == null ? breakpoints[i] : existed;
+        }
+        return result;
+    }
+
+    @Override
+    public void removeBreakpoint(IBreakpoint breakpoint) {
+        try {
+            // Destroy the breakpoint on the debugee VM.
+            breakpoint.close();
+        } catch (Exception e) {
+            logger.log(Level.SEVERE, String.format("Remove breakpoint exception: %s", e.toString()), e);
+        }
+        this.breakpoints.removeIf(candidate -> candidate == breakpoint);
+        for (Map<String, IBreakpoint> breakpointMap : this.sourceToBreakpoints.values()) {
+            if (breakpointMap != null) {
+                breakpointMap.values().removeIf(candidate -> candidate == breakpoint);
+            }
+        }
+    }
+
     private void addBreakpointsInternally(String source, IBreakpoint[] breakpoints) {
         Map<String, IBreakpoint> breakpointMap = this.sourceToBreakpoints.computeIfAbsent(source, k -> new HashMap<>());
 
         if (breakpoints != null && breakpoints.length > 0) {
             for (IBreakpoint breakpoint : breakpoints) {
-                breakpoint.putProperty("id", this.nextBreakpointId.getAndIncrement());
+                breakpoint.putProperty("id", nextBreakpointId.getAndIncrement());
                 this.breakpoints.add(breakpoint);
                 breakpointMap.put(String.valueOf(breakpoint.hashCode()), breakpoint);
             }
@@ -196,7 +230,7 @@ public class BreakpointManager implements IBreakpointManager {
         }
 
         for (IWatchpoint toAdd : toAdds) {
-            toAdd.putProperty("id", this.nextBreakpointId.getAndIncrement());
+            toAdd.putProperty("id", nextBreakpointId.getAndIncrement());
             this.watchpoints.put(getWatchpointKey(toAdd), toAdd);
         }
 
@@ -258,7 +292,7 @@ public class BreakpointManager implements IBreakpointManager {
         }
 
         for (IMethodBreakpoint toAdd : toAdds) {
-            toAdd.putProperty("id", this.nextBreakpointId.getAndIncrement());
+            toAdd.putProperty("id", nextBreakpointId.getAndIncrement());
             this.methodBreakpoints.put(getMethodBreakpointKey(toAdd), toAdd);
         }
 

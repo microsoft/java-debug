@@ -16,6 +16,7 @@ import java.util.Map;
 
 import com.microsoft.java.debug.core.adapter.variables.StackFrameReference;
 import com.sun.jdi.IncompatibleThreadStateException;
+import com.sun.jdi.ObjectCollectedException;
 import com.sun.jdi.StackFrame;
 import com.sun.jdi.ThreadReference;
 
@@ -27,7 +28,25 @@ public class StackFrameManager implements IStackFrameManager {
         ThreadReference thread = ref.getThread();
         int depth = ref.getDepth();
         StackFrame[] frames = threadStackFrameMap.get(thread.uniqueID());
-        return frames == null || frames.length < depth ? null : frames[depth];
+        if (frames == null || frames.length <= depth || frames[depth] == null) {
+            // A stack trace request from the top drops the cached frames and loads only as many as it needs. A caller that got
+            // the reference from an earlier, deeper request can still ask for a frame that is no longer cached.
+            frames = loadStackFrames(thread, depth + 1);
+        }
+        return frames == null ? null : frames[depth];
+    }
+
+    /**
+     * Caches the given number of frames, or returns null if the thread is running or its stack is not that deep.
+     */
+    private StackFrame[] loadStackFrames(ThreadReference thread, int length) {
+        try {
+            StackFrame[] frames = thread.frames(0, length).toArray(new StackFrame[0]);
+            threadStackFrameMap.put(thread.uniqueID(), frames);
+            return frames;
+        } catch (IncompatibleThreadStateException | IndexOutOfBoundsException | ObjectCollectedException e) {
+            return null;
+        }
     }
 
     @Override
@@ -60,12 +79,14 @@ public class StackFrameManager implements IStackFrameManager {
         StackFrame[] old = threadStackFrameMap.get(threadId);
         try {
             StackFrame[] newFrames = thread.frames(start, length).toArray(new StackFrame[0]);
-            if (old == null || (start == 0 && length == old.length)) {
+            if (start == 0 && (old == null || length == old.length)) {
                 threadStackFrameMap.put(threadId, newFrames);
             } else {
-                int maxLength = Math.max(old.length, start + length);
-                StackFrame[] totalFrames = new StackFrame[maxLength];
-                System.arraycopy(old, 0, totalFrames, 0, old.length);
+                int oldLength = old == null ? 0 : old.length;
+                StackFrame[] totalFrames = new StackFrame[Math.max(oldLength, start + length)];
+                if (old != null) {
+                    System.arraycopy(old, 0, totalFrames, 0, oldLength);
+                }
                 System.arraycopy(newFrames, 0, totalFrames, start, length);
                 threadStackFrameMap.put(threadId, totalFrames);
             }

@@ -21,4 +21,26 @@ public interface IStepResultManager {
     JdiMethodResult removeMethodResult(long threadId);
 
     void removeAllMethodResults();
+
+    /**
+     * Remembers a step that is under way.
+     *
+     * @param threadId
+     *              the thread that does the step.
+     * @param cancellation
+     *              gives up the step. It is called if the thread stops for another reason before the step is finished.
+     */
+    void addPendingStep(long threadId, Runnable cancellation);
+
+    boolean hasPendingStep(long threadId);
+
+    /**
+     * Forgets a step because it is finished.
+     */
+    void removePendingStep(long threadId);
+
+    /**
+     * Gives up the step of a thread that stops for another reason. It does nothing if there is none.
+     */
+    void cancelPendingStep(long threadId);
 }

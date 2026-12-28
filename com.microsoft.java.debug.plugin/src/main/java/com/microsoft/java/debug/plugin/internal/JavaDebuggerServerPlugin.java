@@ -30,10 +30,12 @@ public class JavaDebuggerServerPlugin implements BundleActivator {
         JavaDebuggerServerPlugin.context = context;
         LogUtils.initialize(Level.INFO);
         logger.info("Starting " + PLUGIN_ID);
+        McpEndpoint.startIfEnabled();
     }
 
     @Override
     public void stop(BundleContext context) throws Exception {
+        McpEndpoint.stopCurrent();
         JavaDebugServer.shutdownInstance();
         LogUtils.cleanupHandlers();
     }

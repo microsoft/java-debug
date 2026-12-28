@@ -240,6 +240,11 @@ public class Requests {
         public int[] lines = new int[0];
         public Types.SourceBreakpoint[] breakpoints = new Types.SourceBreakpoint[0];
         public boolean sourceModified = false;
+        /**
+         * Not part of the protocol. If true, the breakpoints are added to those that the source has, instead of replacing them.
+         * One that is already in the same place stays as it is.
+         */
+        public boolean addOnly = false;
     }
 
     public static class StackTraceArguments extends Arguments {

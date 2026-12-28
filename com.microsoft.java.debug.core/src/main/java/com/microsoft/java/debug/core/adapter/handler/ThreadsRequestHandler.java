@@ -139,6 +139,7 @@ public class ThreadsRequestHandler implements IDebugRequestHandler {
             context.getDebugSession().suspend();
             context.getProtocolServer().sendEvent(new Events.StoppedEvent("pause", arguments.threadId, true));
             context.getThreadCache().setThreadStoppedReason(arguments.threadId, "pause");
+            context.getThreadCache().setAllThreadsStopped();
         }
         return CompletableFuture.completedFuture(response);
     }
@@ -222,6 +223,7 @@ public class ThreadsRequestHandler implements IDebugRequestHandler {
         context.getDebugSession().suspend();
         context.getProtocolServer().sendEvent(new Events.StoppedEvent("pause", arguments.threadId, true));
         context.getThreadCache().setThreadStoppedReason(arguments.threadId, "pause");
+        context.getThreadCache().setAllThreadsStopped();
         return CompletableFuture.completedFuture(response);
     }
 
@@ -274,6 +276,11 @@ public class ThreadsRequestHandler implements IDebugRequestHandler {
          */
         Consumer<ThreadReference> resumeThread = (ThreadReference tr) -> {
             try {
+                if (tr.suspendCount() > 0) {
+                    // The stack frames that were used for evaluations are no longer valid. A thread that is just evaluating
+                    // something isn't suspended, and must be left alone.
+                    context.getProvider(IEvaluationProvider.class).clearState(tr);
+                }
                 while (tr.suspendCount() > 1) {
                     tr.resume();
                 }
@@ -293,7 +300,10 @@ public class ThreadsRequestHandler implements IDebugRequestHandler {
         context.getDebugSession().getVM().resume();
     }
 
-    private void resumeThread(ThreadReference thread, IDebugAdapterContext context) {
+    /**
+     * Resumes one thread, no matter how often it was suspended, and reports it as continued. It does nothing if the thread is running.
+     */
+    public static void resumeThread(ThreadReference thread, IDebugAdapterContext context) {
         try {
             context.getThreadCache().removeEventThread(thread.uniqueID());
             int suspends = thread.suspendCount();
@@ -315,16 +325,23 @@ public class ThreadsRequestHandler implements IDebugRequestHandler {
         try {
             // Ignore it if the thread status is unknown or zombie
             if (!thread.isSuspended() && thread.status() > 0) {
-                long threadId = thread.uniqueID();
-                context.getStepResultManager().removeMethodResult(threadId);
                 thread.suspend();
-                context.getProtocolServer().sendEvent(new Events.StoppedEvent("pause", threadId));
-                context.getThreadCache().setThreadStoppedReason(threadId, "pause");
+                reportPause(thread, context);
             }
         } catch (ObjectCollectedException ex) {
             // the thread is garbage collected.
             context.getThreadCache().addDeathThread(thread.uniqueID());
         }
+    }
+
+    /**
+     * Reports a thread as stopped after it was suspended.
+     */
+    public static void reportPause(ThreadReference thread, IDebugAdapterContext context) {
+        long threadId = thread.uniqueID();
+        context.getStepResultManager().removeMethodResult(threadId);
+        context.getProtocolServer().sendEvent(new Events.StoppedEvent("pause", threadId));
+        context.getThreadCache().setThreadStoppedReason(threadId, "pause");
     }
 
     static class ThreadInfo {

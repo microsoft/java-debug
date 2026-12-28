@@ -43,6 +43,11 @@ public class Events {
          * focus.
          */
         public Boolean preserveFocusHint;
+        /**
+         * The ids of the breakpoints that caused this event, or null when the reason is not a breakpoint or it is
+         * unknown. It is for clients inside this process only and is not sent to the DA.
+         */
+        public transient int[] hitBreakpointIds;
 
         /**
          * Constructor.
@@ -215,6 +220,20 @@ public class Events {
         }
     }
 
+    public static class LoadedSourceEvent extends DebugEvent {
+        public String reason;
+        public Source source;
+
+        /**
+         * Constructor.
+         */
+        public LoadedSourceEvent(String reason, Source source) {
+            super("loadedSource");
+            this.reason = reason;
+            this.source = source;
+        }
+    }
+
     public static class HotCodeReplaceEvent extends DebugEvent {
         public enum ChangeType {
             ERROR, WARNING, STARTING, END, BUILD_COMPLETE
@@ -240,6 +259,10 @@ public class Events {
 
         public NotificationType notificationType;
         public String message;
+        /**
+         * The id of the breakpoint that it is about, or null. It isn't part of the protocol.
+         */
+        public transient Integer breakpointId;
 
         /**
          * Constructor.
@@ -248,6 +271,11 @@ public class Events {
             super("usernotification");
             this.notificationType = notifyType;
             this.message = message;
+        }
+
+        public UserNotificationEvent(NotificationType notifyType, String message, Integer breakpointId) {
+            this(notifyType, message);
+            this.breakpointId = breakpointId;
         }
     }
 

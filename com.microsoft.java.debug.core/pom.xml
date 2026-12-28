@@ -11,6 +11,8 @@
     <packaging>jar</packaging>
     <name>${base.name} :: Debugger Core</name>
     <properties>
+        <maven.build.timestamp.format>yyyy-MM-dd HH:mm:ss</maven.build.timestamp.format>
+        <debugger.build.time>${maven.build.timestamp}</debugger.build.time>
     </properties>
     <build>
         <directory>target</directory>
@@ -18,6 +20,12 @@
         <testOutputDirectory>target/test-classes</testOutputDirectory>
         <sourceDirectory>src/main/java</sourceDirectory>
         <testSourceDirectory>src/test/java</testSourceDirectory>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>true</filtering>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

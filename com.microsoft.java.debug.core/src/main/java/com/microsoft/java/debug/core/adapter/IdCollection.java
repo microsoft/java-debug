@@ -15,7 +15,6 @@ import java.util.HashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class IdCollection<T> {
-    private int startId;
     private AtomicInteger nextId;
     private HashMap<Integer, T> idMap;
     private HashMap<T, Integer> reverseMap;
@@ -30,17 +29,15 @@ public class IdCollection<T> {
      *              the start id number
      */
     public IdCollection(int startId) {
-        this.startId = startId;
         this.nextId = new AtomicInteger(startId);
         this.idMap = new HashMap<>();
         this.reverseMap = new HashMap<>();
     }
 
     /**
-     * Reset the id to the initial start number.
+     * Remove all ids. They are not used again, so an id that somebody still remembers never means another object.
      */
     public void reset() {
-        this.nextId.set(this.startId);
         this.idMap.clear();
         this.reverseMap.clear();
     }

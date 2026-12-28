@@ -39,7 +39,10 @@ import com.microsoft.java.debug.core.protocol.Responses;
 import com.microsoft.java.debug.core.protocol.Types.Breakpoint;
 import com.microsoft.java.debug.core.protocol.Types.FunctionBreakpoint;
 import com.sun.jdi.ThreadReference;
+import com.sun.jdi.event.Event;
+import com.sun.jdi.event.EventSet;
 import com.sun.jdi.event.MethodEntryEvent;
+import com.sun.jdi.event.StepEvent;
 import com.sun.jdi.request.EventRequest;
 
 public class SetFunctionBreakpointsRequestHandler implements IDebugRequestHandler {
@@ -139,21 +142,20 @@ public class SetFunctionBreakpointsRequestHandler implements IDebugRequestHandle
                         IEvaluationProvider engine = context.getProvider(IEvaluationProvider.class);
 
                         // Find the method breakpoint related to this method entry event
-                        IMethodBreakpoint methodBreakpoint = Stream
-                                .of(context.getBreakpointManager().getMethodBreakpoints())
-                                .filter(mp -> {
-                                    return mp.requests().contains(methodEntryEvent.request())
-                                            && matches(methodEntryEvent, mp);
-                                })
-                                .findFirst().orElse(null);
+                        IMethodBreakpoint methodBreakpoint = findMethodBreakpoint(context, methodEntryEvent);
 
                         if (methodBreakpoint != null) {
-                            if (methodBreakpoint instanceof IEvaluatableBreakpoint
-                                    && ((IEvaluatableBreakpoint) methodBreakpoint).containsConditionalExpression()) {
-                                if (engine.isInEvaluation(bpThread)) {
+                            boolean isInEvaluation = engine.isInEvaluation(bpThread);
+                            boolean isEndOfStep = contains(debugEvent.eventSet, StepEvent.class);
+                            if (!isInEvaluation && !isEndOfStep && contains(debugEvent.eventSet, com.sun.jdi.event.BreakpointEvent.class)) {
+                                // SetBreakpointsRequestHandler decides about all breakpoints in one place, but not at the end of a step.
+                                return;
+                            }
+                            if (containsCondition(methodBreakpoint)) {
+                                if (isInEvaluation) {
                                     return;
                                 }
-                                CompletableFuture.runAsync(() -> {
+                                Runnable evaluation = () -> CompletableFuture.runAsync(() -> {
                                     engine.evaluateForBreakpoint((IEvaluatableBreakpoint) methodBreakpoint, bpThread)
                                             .whenComplete((value, ex) -> {
                                                 boolean resume = SetBreakpointsRequestHandler.handleEvaluationResult(
@@ -166,19 +168,25 @@ public class SetFunctionBreakpointsRequestHandler implements IDebugRequestHandle
                                                 if (resume) {
                                                     debugEvent.eventSet.resume();
                                                 } else {
-                                                    context.getThreadCache().addEventThread(bpThread, "function breakpoint");
                                                     boolean allThreadsStopped = methodEntryEvent.request() != null
                                                             && methodEntryEvent.request().suspendPolicy() == EventRequest.SUSPEND_ALL;
+                                                    context.getThreadCache().addEventThread(bpThread, "function breakpoint", allThreadsStopped);
                                                     context.getProtocolServer().sendEvent(new Events.StoppedEvent(
                                                             "function breakpoint", bpThread.uniqueID(), allThreadsStopped));
                                                 }
                                             });
                                 });
-
+                                // A step that is under way must have noticed the breakpoint before code runs in the thread. If it stops the thread
+                                // here, a condition that is not met must not continue it. But the step goes on if a filter skips this method.
+                                debugEvent.afterEventSet = () -> {
+                                    if (!isEndOfStep || context.getThreadCache().getThreadStoppedReason(bpThread.uniqueID()) == null) {
+                                        evaluation.run();
+                                    }
+                                };
                             } else {
-                                context.getThreadCache().addEventThread(bpThread, "function breakpoint");
                                 boolean allThreadsStopped = methodEntryEvent.request() != null
                                         && methodEntryEvent.request().suspendPolicy() == EventRequest.SUSPEND_ALL;
+                                context.getThreadCache().addEventThread(bpThread, "function breakpoint", allThreadsStopped);
                                 context.getProtocolServer()
                                         .sendEvent(new Events.StoppedEvent("function breakpoint", bpThread.uniqueID(), allThreadsStopped));
                             }
@@ -189,7 +197,28 @@ public class SetFunctionBreakpointsRequestHandler implements IDebugRequestHandle
         }
     }
 
-    private boolean matches(MethodEntryEvent methodEntryEvent, IMethodBreakpoint breakpoint) {
+    private static boolean contains(EventSet eventSet, Class<? extends Event> type) {
+        return eventSet.stream().anyMatch(type::isInstance);
+    }
+
+    /**
+     * Whether an event belongs to a function breakpoint.
+     */
+    static boolean isStop(IDebugAdapterContext context, Event event) {
+        return event instanceof MethodEntryEvent && findMethodBreakpoint(context, (MethodEntryEvent) event) != null;
+    }
+
+    private static IMethodBreakpoint findMethodBreakpoint(IDebugAdapterContext context, MethodEntryEvent methodEntryEvent) {
+        return Stream.of(context.getBreakpointManager().getMethodBreakpoints())
+                .filter(mp -> mp.requests().contains(methodEntryEvent.request()) && matches(methodEntryEvent, mp))
+                .findFirst().orElse(null);
+    }
+
+    private static boolean containsCondition(IMethodBreakpoint breakpoint) {
+        return breakpoint instanceof IEvaluatableBreakpoint && ((IEvaluatableBreakpoint) breakpoint).containsConditionalExpression();
+    }
+
+    private static boolean matches(MethodEntryEvent methodEntryEvent, IMethodBreakpoint breakpoint) {
         return breakpoint.className().equals(methodEntryEvent.location().declaringType().name())
                 && breakpoint.methodName().equals(methodEntryEvent.method().name());
     }

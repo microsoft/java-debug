@@ -21,6 +21,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import com.microsoft.java.debug.core.BuildInfo;
 import com.microsoft.java.debug.core.Configuration;
 import com.microsoft.java.debug.core.DebugUtility;
 import com.microsoft.java.debug.core.IDebugSession;
@@ -63,6 +64,7 @@ public class AttachRequestHandler implements IDebugRequestHandler {
                 AdapterUtils.setErrorResponse(response, ErrorCode.SESSION_NOT_INITIALIZED, errorMessage));
         }
         AttachArguments attachArguments = (AttachArguments) arguments;
+        context.getProtocolServer().sendEvent(Events.OutputEvent.createConsoleOutput(BuildInfo.getBanner()));
         context.setAttached(true);
         context.setSourcePaths(attachArguments.sourcePaths);
         context.setDebuggeeEncoding(StandardCharsets.UTF_8); // Use UTF-8 as debuggee's default encoding format.

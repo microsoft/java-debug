@@ -11,24 +11,31 @@
 
 package com.microsoft.java.debug.core.adapter.handler;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.apache.commons.io.FilenameUtils;
 import org.apache.commons.lang3.StringUtils;
 
 import com.microsoft.java.debug.core.Configuration;
+import com.microsoft.java.debug.core.DebugEvent;
 import com.microsoft.java.debug.core.DebugException;
 import com.microsoft.java.debug.core.DebugSettings;
 import com.microsoft.java.debug.core.DebugSettings.Switch;
 import com.microsoft.java.debug.core.IBreakpoint;
 import com.microsoft.java.debug.core.IDebugSession;
 import com.microsoft.java.debug.core.IEvaluatableBreakpoint;
+import com.microsoft.java.debug.core.IMethodBreakpoint;
 import com.microsoft.java.debug.core.JavaBreakpointLocation;
 import com.microsoft.java.debug.core.adapter.AdapterUtils;
 import com.microsoft.java.debug.core.adapter.ErrorCode;
@@ -55,6 +62,7 @@ import com.sun.jdi.VMDisconnectedException;
 import com.sun.jdi.Value;
 import com.sun.jdi.event.BreakpointEvent;
 import com.sun.jdi.event.Event;
+import com.sun.jdi.event.EventSet;
 import com.sun.jdi.event.StepEvent;
 import com.sun.jdi.request.EventRequest;
 
@@ -110,8 +118,10 @@ public class SetBreakpointsRequestHandler implements IDebugRequestHandler {
             IBreakpoint[] toAdds = this.convertClientBreakpointsToDebugger(sourcePath, bpArguments.breakpoints, context);
             // See the VSCode bug https://github.com/Microsoft/vscode/issues/36471.
             // The source uri sometimes is encoded by VSCode, the debugger will decode it to keep the uri consistent.
-            IBreakpoint[] added = context.getBreakpointManager()
-                                         .setBreakpoints(AdapterUtils.decodeURIComponent(sourcePath), toAdds, bpArguments.sourceModified);
+            String breakpointSource = AdapterUtils.decodeURIComponent(sourcePath);
+            IBreakpoint[] added = bpArguments.addOnly
+                    ? context.getBreakpointManager().addBreakpoints(breakpointSource, toAdds)
+                    : context.getBreakpointManager().setBreakpoints(breakpointSource, toAdds, bpArguments.sourceModified);
             for (int i = 0; i < bpArguments.breakpoints.length; i++) {
                 added[i].setAsync(context.asyncJDWP());
                 // For newly added breakpoint, should install it to debuggee first.
@@ -120,7 +130,7 @@ public class SetBreakpointsRequestHandler implements IDebugRequestHandler {
                         Events.BreakpointEvent bpEvent = new Events.BreakpointEvent("changed", this.convertDebuggerBreakpointToClient(bp, context));
                         context.getProtocolServer().sendEvent(bpEvent);
                     });
-                } else if (added[i].className() != null) {
+                } else if (added[i].className() != null && !bpArguments.addOnly) {
                     if (toAdds[i].getHitCount() != added[i].getHitCount()) {
                         // Update hitCount condition.
                         added[i].setHitCount(toAdds[i].getHitCount());
@@ -172,64 +182,150 @@ public class SetBreakpointsRequestHandler implements IDebugRequestHandler {
         return sourcePath;
     }
 
-    private IBreakpoint getAssociatedEvaluatableBreakpoint(IDebugAdapterContext context, BreakpointEvent event) {
-        return Arrays.asList(context.getBreakpointManager().getBreakpoints()).stream().filter(
-            bp -> {
-                return bp instanceof IEvaluatableBreakpoint
-                    && ((IEvaluatableBreakpoint) bp).containsEvaluatableExpression()
-                    && bp.requests().contains(event.request());
-            }
-        ).findFirst().orElse(null);
-    }
-
     private void registerBreakpointHandler(IDebugAdapterContext context) {
         IDebugSession debugSession = context.getDebugSession();
         if (debugSession != null) {
             debugSession.getEventHub().events().filter(debugEvent -> debugEvent.event instanceof BreakpointEvent).subscribe(debugEvent -> {
-                Event event = debugEvent.event;
-                if (debugEvent.eventSet.size() > 1 && debugEvent.eventSet.stream().anyMatch(t -> t instanceof StepEvent)) {
-                    // The StepEvent and BreakpointEvent are grouped in the same event set only if they occurs at the same location and in the same thread.
-                    // In order to avoid two duplicated StoppedEvents, the debugger will skip the BreakpointEvent.
-                } else {
-                    ThreadReference bpThread = ((BreakpointEvent) event).thread();
-                    IEvaluationProvider engine = context.getProvider(IEvaluationProvider.class);
-                    if (engine.isInEvaluation(bpThread)) {
-                        return;
-                    }
-
-                    // find the breakpoint related to this breakpoint event
-                    IBreakpoint expressionBP = getAssociatedEvaluatableBreakpoint(context, (BreakpointEvent) event);
-                    String breakpointName = computeBreakpointName(event.request());
-
-                    if (expressionBP != null) {
-                        CompletableFuture.runAsync(() -> {
-                            engine.evaluateForBreakpoint((IEvaluatableBreakpoint) expressionBP, bpThread).whenComplete((value, ex) -> {
-                                boolean resume = handleEvaluationResult(context, bpThread, (IEvaluatableBreakpoint) expressionBP, value, ex);
-                                // Clear the evaluation environment caused by above evaluation.
-                                engine.clearState(bpThread);
-
-                                if (resume) {
-                                    debugEvent.eventSet.resume();
-                                } else {
-                                    context.getThreadCache().addEventThread(bpThread, breakpointName);
-                                    boolean allThreadsStopped = event.request() != null
-                                            && event.request().suspendPolicy() == EventRequest.SUSPEND_ALL;
-                                    context.getProtocolServer().sendEvent(new Events.StoppedEvent(
-                                            breakpointName, bpThread.uniqueID(), allThreadsStopped));
-                                }
-                            });
-                        });
-                    } else {
-                        context.getThreadCache().addEventThread(bpThread, breakpointName);
-                        boolean allThreadsStopped = event.request() != null
-                                && event.request().suspendPolicy() == EventRequest.SUSPEND_ALL;
-                        context.getProtocolServer().sendEvent(new Events.StoppedEvent(
-                                breakpointName, bpThread.uniqueID(), allThreadsStopped));
-                    }
-                    debugEvent.shouldResume = false;
+                try {
+                    handleBreakpointEvent(context, debugEvent);
+                } catch (VMDisconnectedException e) {
+                    // The program has ended.
+                } catch (RuntimeException e) {
+                    // If it got out of here, this subscriber would never be called again.
+                    logger.log(Level.SEVERE, String.format("Failed to handle a breakpoint event: %s", e.toString()), e);
+                    debugEvent.shouldResume = true;
                 }
             });
         }
+    }
+
+    private void handleBreakpointEvent(IDebugAdapterContext context, DebugEvent debugEvent) {
+        Event event = debugEvent.event;
+        if (debugEvent.eventSet.size() > 1 && debugEvent.eventSet.stream().anyMatch(t -> t instanceof StepEvent)) {
+            // The StepEvent and BreakpointEvent are grouped in the same event set only if they occurs at the same location and in the same thread.
+            // In order to avoid two duplicated StoppedEvents, the debugger will skip the BreakpointEvent.
+        } else {
+            ThreadReference bpThread = ((BreakpointEvent) event).thread();
+            IEvaluationProvider engine = context.getProvider(IEvaluationProvider.class);
+            if (engine.isInEvaluation(bpThread)) {
+                return;
+            }
+
+            List<Event> breakpointEvents = debugEvent.eventSet.stream().filter(t -> t instanceof BreakpointEvent).collect(Collectors.toList());
+            if (breakpointEvents.get(0) != event) {
+                // It is handled together with the first one.
+                return;
+            }
+
+            List<EventRequest> hits = debugEvent.eventSet.stream()
+                    .filter(t -> t instanceof BreakpointEvent || SetFunctionBreakpointsRequestHandler.isStop(context, t))
+                    .map(Event::request).filter(Objects::nonNull).collect(Collectors.toList());
+            if (hits.isEmpty()) {
+                // The breakpoint was removed while the event was on its way here, so nobody wants the thread to stop.
+                return;
+            }
+
+            debugEvent.shouldResume = false;
+            handleHits(context, debugEvent, bpThread, hits);
+        }
+    }
+
+    /**
+     * Decides whether a thread stops where it hit breakpoints.
+     *
+     * <p>There can be more than one, because different lines may be the same place for the JVM, for example the declaration of a method and its
+     * first statement. The thread stops once if any of them wants that.</p>
+     */
+    private void handleHits(IDebugAdapterContext context, DebugEvent debugEvent, ThreadReference thread, List<EventRequest> hits) {
+        EventSet eventSet = debugEvent.eventSet;
+        // The event of a function breakpoint comes first, but the line is what the user should hear about.
+        EventRequest unconditional = hits.stream().filter(hit -> !containsExpression(hit)).reduce((first, second) -> second).orElse(null);
+
+        // Conditions make no difference if the thread stops anyway, but messages are logged nevertheless. So they come before the conditions.
+        Deque<EventRequest> toEvaluate = hits.stream().filter(hit -> containsExpression(hit) && (unconditional == null || isLogpoint(hit)))
+                .sorted(Comparator.comparing(hit -> !isLogpoint(hit)))
+                .collect(Collectors.toCollection(ArrayDeque::new));
+        if (toEvaluate.isEmpty()) {
+            stop(context, eventSet, thread, unconditional, hits);
+        } else {
+            // A step that is under way must have noticed the breakpoint before code runs in the thread.
+            debugEvent.afterEventSet = () -> CompletableFuture.runAsync(
+                () -> evaluateHits(context, eventSet, thread, unconditional, hits, toEvaluate));
+        }
+    }
+
+    /**
+     * Evaluates conditions and log messages one after the other, until one of the conditions is met.
+     */
+    private void evaluateHits(IDebugAdapterContext context, EventSet eventSet, ThreadReference thread, EventRequest unconditional,
+            List<EventRequest> hits, Deque<EventRequest> toEvaluate) {
+        IEvaluationProvider engine = context.getProvider(IEvaluationProvider.class);
+        EventRequest hit = toEvaluate.poll();
+        IEvaluatableBreakpoint breakpoint = (IEvaluatableBreakpoint) getBreakpoint(hit);
+        CompletableFuture<Value> evaluation;
+        try {
+            evaluation = engine.evaluateForBreakpoint(breakpoint, thread);
+        } catch (RuntimeException | Error e) {
+            // For example, the user has just removed the condition. Without a decision the thread would be suspended for ever.
+            evaluation = CompletableFuture.failedFuture(e);
+        }
+        evaluation.whenComplete((value, ex) -> {
+            boolean resume = handleEvaluationResult(context, thread, breakpoint, value, ex);
+            // Clear the evaluation environment caused by above evaluation.
+            engine.clearState(thread);
+
+            if (!resume) {
+                if (!isDisconnected(ex)) {
+                    stop(context, eventSet, thread, hit, hits);
+                }
+                return;
+            }
+
+            hits.remove(hit);
+            if (!toEvaluate.isEmpty()) {
+                evaluateHits(context, eventSet, thread, unconditional, hits, toEvaluate);
+            } else if (unconditional != null) {
+                stop(context, eventSet, thread, unconditional, hits);
+            } else {
+                eventSet.resume();
+            }
+        });
+    }
+
+    /**
+     * Reports that a thread stopped.
+     *
+     * @param cause
+     *              the breakpoint that decided it.
+     * @param hits
+     *              all breakpoints that wanted it, or may have wanted it.
+     */
+    private void stop(IDebugAdapterContext context, EventSet eventSet, ThreadReference thread, EventRequest cause, List<EventRequest> hits) {
+        String breakpointName = computeBreakpointName(cause);
+        context.getStepResultManager().cancelPendingStep(thread.uniqueID());
+        boolean allThreadsStopped = eventSet.suspendPolicy() == EventRequest.SUSPEND_ALL;
+        context.getThreadCache().addEventThread(thread, breakpointName, allThreadsStopped);
+        Events.StoppedEvent stoppedEvent = new Events.StoppedEvent(breakpointName, thread.uniqueID(), allThreadsStopped);
+        stoppedEvent.hitBreakpointIds = hits.stream().mapToInt(hit -> getId(getBreakpoint(hit))).distinct().toArray();
+        context.getProtocolServer().sendEvent(stoppedEvent);
+    }
+
+    /** Gets the breakpoint, which can also be a function breakpoint. */
+    private static Object getBreakpoint(EventRequest request) {
+        return request.getProperty(IBreakpoint.REQUEST_BREAKPOINT);
+    }
+
+    private static boolean containsExpression(EventRequest request) {
+        Object breakpoint = getBreakpoint(request);
+        return breakpoint instanceof IEvaluatableBreakpoint && ((IEvaluatableBreakpoint) breakpoint).containsEvaluatableExpression();
+    }
+
+    private static boolean isLogpoint(EventRequest request) {
+        return ((IEvaluatableBreakpoint) getBreakpoint(request)).containsLogpointExpression();
+    }
+
+    private static boolean isDisconnected(Throwable error) {
+        return error != null && (error instanceof VMDisconnectedException || error.getCause() instanceof VMDisconnectedException);
     }
 
     private String computeBreakpointName(EventRequest request) {
@@ -253,7 +349,8 @@ public class SetBreakpointsRequestHandler implements IDebugRequestHandler {
                 logger.log(Level.SEVERE, String.format("[Logpoint]: %s", ex.getMessage() != null ? ex.getMessage() : ex.toString()), ex);
                 context.getProtocolServer().sendEvent(new Events.UserNotificationEvent(
                     Events.UserNotificationEvent.NotificationType.ERROR,
-                    String.format("[Logpoint] Log message '%s' error: %s", breakpoint.getLogMessage(), ex.getMessage())));
+                    String.format("[Logpoint] Log message '%s' error: %s", breakpoint.getLogMessage(), ex.getMessage()),
+                    getId(breakpoint)));
             } else if (value != null) {
                 if (value instanceof StringReference) {
                     String message = ((StringReference) value).value();
@@ -283,20 +380,29 @@ public class SetBreakpointsRequestHandler implements IDebugRequestHandler {
                 if (context.isVmTerminated()) {
                     // do nothing
                 } else if (ex != null) {
-                    if (!(ex instanceof VMDisconnectedException || ex.getCause() instanceof VMDisconnectedException)) {
+                    if (!isDisconnected(ex)) {
                         logger.log(Level.SEVERE, String.format("[ConditionalBreakpoint]: %s", ex.getMessage() != null ? ex.getMessage() : ex.toString()), ex);
                         context.getProtocolServer().sendEvent(new Events.UserNotificationEvent(
                                 Events.UserNotificationEvent.NotificationType.ERROR,
-                                String.format("Breakpoint condition '%s' error: %s", breakpoint.getCondition(), ex.getMessage())));
+                                String.format("Breakpoint condition '%s' error: %s", breakpoint.getCondition(), ex.getMessage()),
+                                getId(breakpoint)));
                     }
                 } else if (value == null || resultNotBoolean) {
                     context.getProtocolServer().sendEvent(new Events.UserNotificationEvent(
                             Events.UserNotificationEvent.NotificationType.WARNING,
-                            String.format("Result of breakpoint condition '%s' is not a boolean, please correct your expression.", breakpoint.getCondition())));
+                            String.format("Result of breakpoint condition '%s' is not a boolean, please correct your expression.", breakpoint.getCondition()),
+                            getId(breakpoint)));
                 }
                 return false;
             }
         }
+    }
+
+    private static Integer getId(Object breakpoint) {
+        if (breakpoint instanceof IMethodBreakpoint) {
+            return (Integer) ((IMethodBreakpoint) breakpoint).getProperty("id");
+        }
+        return breakpoint instanceof IBreakpoint ? (Integer) ((IBreakpoint) breakpoint).getProperty("id") : null;
     }
 
     private Types.Breakpoint convertDebuggerBreakpointToClient(IBreakpoint breakpoint, IDebugAdapterContext context) {

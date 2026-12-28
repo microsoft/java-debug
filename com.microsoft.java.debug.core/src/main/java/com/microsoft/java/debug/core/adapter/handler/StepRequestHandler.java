@@ -53,6 +53,7 @@ import com.sun.jdi.event.BreakpointEvent;
 import com.sun.jdi.event.Event;
 import com.sun.jdi.event.ExceptionEvent;
 import com.sun.jdi.event.LocatableEvent;
+import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.event.MethodExitEvent;
 import com.sun.jdi.event.StepEvent;
 import com.sun.jdi.request.EventRequest;
@@ -84,20 +85,34 @@ public class StepRequestHandler implements IDebugRequestHandler {
             thread = DebugUtility.getThread(context.getDebugSession(), threadId);
         }
         if (thread != null) {
+            if (context.getStepResultManager().hasPendingStep(threadId) && !context.getThreadCache().isReportedAsStopped(threadId)) {
+                // The client does not know that yet, for example because the user has pressed the key twice. The earlier step goes on. Whether
+                // the thread is suspended makes no difference: it also is while somebody finds out if it has to stop.
+                throw AdapterUtils.createCompletionException(
+                    String.format("Failed to step because the thread '%s' has not finished the previous step.", thread.name()),
+                    ErrorCode.STEP_FAILURE);
+            }
+            // If there still is one, the thread stopped for another reason before it finished that step.
+            context.getStepResultManager().cancelPendingStep(threadId);
             JdiExceptionReference exception = context.getExceptionManager().removeException(threadId);
             context.getStepResultManager().removeMethodResult(threadId);
+            ThreadState threadState = new ThreadState();
             try {
                 final ThreadReference targetThread = thread;
-                ThreadState threadState = new ThreadState();
                 threadState.threadId = threadId;
                 threadState.pendingStepType = command;
                 threadState.eventSubscription = context.getDebugSession().getEventHub().events()
-                    .filter(debugEvent -> (debugEvent.event instanceof StepEvent && debugEvent.event.request().equals(threadState.pendingStepRequest))
-                        || (debugEvent.event instanceof MethodExitEvent && debugEvent.event.request().equals(threadState.pendingMethodExitRequest))
+                    .filter(debugEvent -> (debugEvent.event instanceof StepEvent && isCausedBy(debugEvent.event, threadState.pendingStepRequest))
+                        || (debugEvent.event instanceof MethodExitEvent && isCausedBy(debugEvent.event, threadState.pendingMethodExitRequest))
                         || debugEvent.event instanceof BreakpointEvent
-                        || debugEvent.event instanceof ExceptionEvent)
+                        || debugEvent.event instanceof ExceptionEvent
+                        || SetFunctionBreakpointsRequestHandler.isStop(context, debugEvent.event))
                     .subscribe(debugEvent -> {
-                        handleDebugEvent(debugEvent, context.getDebugSession(), context, threadState);
+                        synchronized (threadState) {
+                            if (!threadState.isCancelled) {
+                                handleDebugEvent(debugEvent, context.getDebugSession(), context, threadState);
+                            }
+                        }
                     });
 
                 if (command == Command.STEPIN) {
@@ -188,10 +203,18 @@ public class StepRequestHandler implements IDebugRequestHandler {
                     threadState.pendingMethodExitRequest.enable();
                 }
 
+                context.getStepResultManager().addPendingStep(threadId, () -> {
+                    if (threadState.targetStepIn == null) {
+                        cancelStep(context, threadState);
+                    }
+                });
                 context.getThreadCache().removeEventThread(thread.uniqueID());
+                context.getThreadCache().setThreadStoppedReason(threadId, null);
+                context.getStackFrameManager().clearStackFrames(thread);
                 DebugUtility.resumeThread(thread);
                 ThreadsRequestHandler.checkThreadRunningAndRecycleIds(thread, context);
             } catch (IncompatibleThreadStateException ex) {
+                cancelStep(context, threadState);
                 // Roll back the Exception info if stepping fails.
                 context.getExceptionManager().setException(threadId, exception);
                 final String failureMessage = String.format("Failed to step because the thread '%s' is not suspended in the target VM.", thread.name());
@@ -200,6 +223,7 @@ public class StepRequestHandler implements IDebugRequestHandler {
                     ErrorCode.STEP_FAILURE,
                     ex);
             } catch (IndexOutOfBoundsException ex) {
+                cancelStep(context, threadState);
                 // Roll back the Exception info if stepping fails.
                 context.getExceptionManager().setException(threadId, exception);
                 final String failureMessage = String.format("Failed to step because the thread '%s' doesn't contain any stack frame", thread.name());
@@ -208,6 +232,7 @@ public class StepRequestHandler implements IDebugRequestHandler {
                     ErrorCode.STEP_FAILURE,
                     ex);
             } catch (Exception ex) {
+                cancelStep(context, threadState);
                 // Roll back the Exception info if stepping fails.
                 context.getExceptionManager().setException(threadId, exception);
                 final String failureMessage = String.format("Failed to step because of the error '%s'", ex.getMessage());
@@ -221,26 +246,44 @@ public class StepRequestHandler implements IDebugRequestHandler {
         return CompletableFuture.completedFuture(response);
     }
 
+    /**
+     * Checks which request an event belongs to. An event has none if its request was deleted while the event was on its way.
+     */
+    private static boolean isCausedBy(Event event, EventRequest request) {
+        return request != null && request.equals(event.request());
+    }
+
     private void handleDebugEvent(DebugEvent debugEvent, IDebugSession debugSession, IDebugAdapterContext context,
             ThreadState threadState) {
         Event event = debugEvent.event;
         EventRequestManager eventRequestManager = debugSession.getVM().eventRequestManager();
 
-        // When a breakpoint occurs, abort any pending step requests from the same thread.
-        if (event instanceof BreakpointEvent || event instanceof ExceptionEvent) {
-            // if we have a pending target step in then ignore and continue.
-            if (threadState.targetStepIn != null) {
-                debugEvent.shouldResume = true;
+        // When a breakpoint or an exception stops the same thread, whoever handles that event cancels the pending step. Not every breakpoint
+        // does stop the thread, for example a logpoint does not.
+        if (event instanceof BreakpointEvent || event instanceof ExceptionEvent || event instanceof MethodEntryEvent) {
+            ThreadReference thread = ((LocatableEvent) event).thread();
+            if (thread.uniqueID() != threadState.threadId || debugEvent.eventSet.stream().anyMatch(other -> other instanceof StepEvent)) {
                 return;
             }
 
-            long threadId = ((LocatableEvent) event).thread().uniqueID();
-            if (threadId == threadState.threadId && threadState.pendingStepRequest != null) {
+            if (threadState.targetStepIn != null) {
+                if (!(event instanceof MethodEntryEvent)) {
+                    // if we have a pending target step in then ignore and continue.
+                    debugEvent.shouldResume = true;
+                }
+            } else if (threadState.pendingStepRequest != null && threadState.pendingStepRequest.depth() == StepRequest.STEP_INTO) {
+                // It would step into the condition of the breakpoint. If the thread does not stop here, it is enough to leave the method
+                // that this step skips, or to get to the next line.
                 threadState.deleteStepRequest(eventRequestManager);
-                threadState.deleteMethodExitRequest(eventRequestManager);
-                context.getStepResultManager().removeMethodResult(threadId);
-                if (threadState.eventSubscription != null) {
-                    threadState.eventSubscription.dispose();
+                String[] allowedClasses = context.getStepFilters().allowClasses;
+                String[] skippedClasses = context.getStepFilters().skipClasses;
+                try {
+                    threadState.pendingStepRequest = thread.frameCount() > threadState.stackDepth
+                        ? DebugUtility.createStepOutRequest(thread, allowedClasses, skippedClasses)
+                        : DebugUtility.createStepOverRequest(thread, allowedClasses, skippedClasses);
+                    threadState.pendingStepRequest.enable();
+                } catch (IncompatibleThreadStateException ex) {
+                    context.getStepResultManager().cancelPendingStep(threadState.threadId);
                 }
             }
         } else if (event instanceof StepEvent) {
@@ -309,7 +352,9 @@ public class StepRequestHandler implements IDebugRequestHandler {
             if (threadState.eventSubscription != null) {
                 threadState.eventSubscription.dispose();
             }
+            // In this order, because the thread can do another step as soon as it has a reason to be stopped.
             context.getThreadCache().addEventThread(thread, "step");
+            context.getStepResultManager().removePendingStep(threadId);
             context.getProtocolServer().sendEvent(new Events.StoppedEvent("step", thread.uniqueID()));
             debugEvent.shouldResume = false;
         } else if (event instanceof MethodExitEvent) {
@@ -325,6 +370,20 @@ public class StepRequestHandler implements IDebugRequestHandler {
                 }
             }
             debugEvent.shouldResume = true;
+        }
+    }
+
+    private static void cancelStep(IDebugAdapterContext context, ThreadState threadState) {
+        EventRequestManager eventRequestManager = context.getDebugSession().getVM().eventRequestManager();
+        // The end of the step may just be handled.
+        synchronized (threadState) {
+            threadState.isCancelled = true;
+            threadState.deleteStepRequest(eventRequestManager);
+            threadState.deleteMethodExitRequest(eventRequestManager);
+            context.getStepResultManager().removeMethodResult(threadState.threadId);
+            if (threadState.eventSubscription != null) {
+                threadState.eventSubscription.dispose();
+            }
         }
     }
 
@@ -479,15 +538,20 @@ public class StepRequestHandler implements IDebugRequestHandler {
         Location stepLocation = null;
         Disposable eventSubscription = null;
         MethodInvocation targetStepIn = null;
+        boolean isCancelled = false;
 
         public void deleteMethodExitRequest(EventRequestManager manager) {
-            DebugUtility.deleteEventRequestSafely(manager, this.pendingMethodExitRequest);
-            this.pendingMethodExitRequest = null;
+            if (this.pendingMethodExitRequest != null) {
+                DebugUtility.deleteEventRequestSafely(manager, this.pendingMethodExitRequest);
+                this.pendingMethodExitRequest = null;
+            }
         }
 
         public void deleteStepRequest(EventRequestManager manager) {
-            DebugUtility.deleteEventRequestSafely(manager, this.pendingStepRequest);
-            this.pendingStepRequest = null;
+            if (this.pendingStepRequest != null) {
+                DebugUtility.deleteEventRequestSafely(manager, this.pendingStepRequest);
+                this.pendingStepRequest = null;
+            }
         }
     }
 }

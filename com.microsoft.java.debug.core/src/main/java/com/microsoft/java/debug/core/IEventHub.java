@@ -18,6 +18,13 @@ import io.reactivex.Observable;
 public interface IEventHub extends AutoCloseable {
     void start(VirtualMachine vm);
 
+    /**
+     * Whether an event is being handled at the moment. Some events suspend all threads of the program until that is done.
+     */
+    default boolean isHandlingEvent() {
+        return false;
+    }
+
     Observable<DebugEvent> events();
 
     Observable<DebugEvent> breakpointEvents();
